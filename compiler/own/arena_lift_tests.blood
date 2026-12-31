@@ -86,3 +86,17 @@ test "arena lift: a demoted block cannot reach the arena a helper's service laye
     let src = "${AL_TAKE}${helper}fn entry() -> u64 { provide { std.mem.Arena } { provide { TouchLay } { let s: view str = take(|| -> view str { let _ = run_touch()\n \"x\" })\n s.len } } }"
     assert al_verdict(src, 9203).starts_with("rejected block_expand")
 }
+
+test "arena lift: a demoted block cannot reach the arena a generic's own bound names" {
+    // The generic states the arena in its own `needs`, so the call resolves through
+    // `Callee.Slot` and the bound row itself is the one that names the arena. The enclosing
+    // `provide` is unreachable from a demoted block, so the lift is the stage that refuses.
+    let generic = "fn make<T>(init: T) -> u64 needs { std.mem.Arena } { let s: [u64] = std.slice.new<u64>(2, 7)\n s[0] }\n"
+    let src = "${AL_TAKE}${generic}fn entry() -> u64 { provide { std.mem.Arena } { let s: view str = take(|| -> view str { let _ = make<u64>(7)\n \"x\" })\n s.len } }"
+    assert al_verdict(src, 9204).starts_with("rejected block_expand")
+    // Without the own bound the generic body has nothing to wire the arena from and fails
+    // earlier (`service_wiring` in `al.make`), so the pair pins the own bound, not evidence.
+    let unbound = "fn make<T>(init: T) -> u64 { let s: [u64] = std.slice.new<u64>(2, 7)\n s[0] }\n"
+    let usrc = "${AL_TAKE}${unbound}fn entry() -> u64 { provide { std.mem.Arena } { let s: view str = take(|| -> view str { let _ = make<u64>(7)\n \"x\" })\n s.len } }"
+    assert al_verdict(usrc, 9204).starts_with("rejected service_wiring")
+}
