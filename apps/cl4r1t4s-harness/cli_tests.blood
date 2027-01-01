@@ -1,0 +1,492 @@
+namespace clh
+
+priv const CLI_FIXTURE: str = "apps/cl4r1t4s-harness/fixtures/week1-hello.jsonl"
+
+priv fn cli_put(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, content)?
+}
+
+priv fn cli_capture_reset() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    std.sys.Stdio.Capture.set_tty(false)
+}
+
+priv fn cli_stdout() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+priv fn cli_stderr() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stderr_text()?
+}
+
+priv fn cli_last_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    let lines = text.trim().split("\n")
+    std.json.decode<std.json.Value>(lines[lines.len() - 1])?
+}
+
+test "Week 1 CLI: fixture replay validates and a perturbed tool result fails" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        cli_capture_reset()
+        let dir = std.r#test.TempDir.with_prefix("clh-cli-week1")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let session = "${dir.path()}/session.jsonl"
+        let args: Vec<str> = Vec.new()
+        args.push("replay")
+        args.push("--fixture")
+        args.push(CLI_FIXTURE.clone())
+        args.push("--workspace")
+        args.push(dir.path())
+        args.push("--yes")
+        args.push("--json")
+        args.push("--session")
+        args.push(session.clone())
+        assert cli_main(args) == 0
+        let final = cli_last_json(cli_stdout()?)?
+        assert (json_field_str(final, "type") ?? "") == "final"
+        assert json_field_bool(final, "ok") ?? false
+        assert json_field_bool(final, "validationOk") ?? false
+        assert (json_field_str(final, "text") ?? "") == "Done: hello.txt contains hello world."
+        assert std.sys.Fs.read_text("${dir.path()}/hello.txt")? == "hello world\n"
+
+        cli_capture_reset()
+        let validate_args: Vec<str> = Vec.new()
+        validate_args.push("validate")
+        validate_args.push(session.clone())
+        validate_args.push("--json")
+        assert cli_main(validate_args) == 0
+
+        let raw = std.sys.Fs.read_text(session)?
+        let tampered = raw.replace("hello world", "PERTURBED world")
+        let bad = "${dir.path()}/tampered.jsonl"
+        cli_put(bad, tampered)?
+        cli_capture_reset()
+        let bad_args: Vec<str> = Vec.new()
+        bad_args.push("validate")
+        bad_args.push(bad)
+        bad_args.push("--json")
+        assert cli_main(bad_args) == 1
+        let report = std.json.decode<std.json.Value>(cli_stdout()?.trim())?
+        assert !(json_field_bool(report, "ok") ?? true)
+        assert cli_stdout()?.contains("payload fingerprint mismatch")
+    }
+}
+
+test "D4: JSON NDJSON is bounded and usage errors exit 2" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        cli_capture_reset()
+        let dir = std.r#test.TempDir.with_prefix("clh-cli-d4")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let session = "${dir.path()}/s.jsonl"
+        let args: Vec<str> = Vec.new()
+        args.push("replay")
+        args.push("--fixture")
+        args.push(CLI_FIXTURE.clone())
+        args.push("--workspace")
+        args.push(dir.path())
+        args.push("--yes")
+        args.push("--json")
+        args.push("--session")
+        args.push(session.clone())
+        assert cli_main(args) == 0
+        let out = cli_stdout()?
+        let lines = out.trim().split("\n")
+        let saw_call = false
+        let saw_result = false
+        let saw_final = false
+        for line in lines {
+            assert line.len() <= 16384
+            let parsed = std.json.decode<std.json.Value>(line)?
+            let kind = json_field_str(parsed, "type") ?? ""
+            if kind == "tool/call" { saw_call = true }
+            if kind == "tool/result" { saw_result = true }
+            if kind == "final" { saw_final = true }
+        }
+        assert saw_call
+        assert saw_result
+        assert saw_final
+        let log = SessionLog.open(session)?
+        assert log.find("tool/call").len() == 2
+        assert log.find("tool/result").len() == 2
+        assert log.find("fs/write").len() == 1
+        assert validate_replay(log.entries(), ValidateOptions {}).ok
+
+        cli_capture_reset()
+        let missing: Vec<str> = Vec.new()
+        missing.push("run")
+        missing.push("--provider")
+        missing.push("mock")
+        missing.push("--workspace")
+        missing.push(dir.path())
+        assert cli_main(missing) == 2
+
+        cli_capture_reset()
+        let unknown: Vec<str> = Vec.new()
+        unknown.push("bogus")
+        assert cli_main(unknown) == 2
+
+        let broken = "${dir.path()}/broken.jsonl"
+        let fixture = std.sys.Fs.read_text(CLI_FIXTURE)?
+        cli_put(broken, fixture.replace("clh-prompt-1", "old-template"))?
+        cli_capture_reset()
+        let broken_args: Vec<str> = Vec.new()
+        broken_args.push("replay")
+        broken_args.push("--fixture")
+        broken_args.push(broken)
+        broken_args.push("--workspace")
+        broken_args.push(dir.path())
+        broken_args.push("--yes")
+        broken_args.push("--json")
+        broken_args.push("--session")
+        broken_args.push("${dir.path()}/broken-session.jsonl")
+        assert cli_main(broken_args) == 1
+        assert cli_stdout()?.contains("FIXTURE_TEMPLATE_MISMATCH")
+    }
+}
+
+test "FIND-1: a non-TTY run denies process tools without reading stdin" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        cli_capture_reset()
+        let dir = std.r#test.TempDir.with_prefix("clh-cli-find1")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = "${dir.path()}/script.json"
+        cli_put(script, "[{\"kind\":\"stream\",\"toolCalls\":[{\"id\":\"p1\",\"name\":\"process_exec\",\"argsRaw\":\"{\\\"argv\\\":[\\\"node\\\",\\\"-e\\\",\\\"process.stdout.write(1)\\\"]}\"}]},{\"kind\":\"stream\",\"text\":\"denied path done\"}]")?
+        let session = "${dir.path()}/s.jsonl"
+        let args: Vec<str> = Vec.new()
+        args.push("run")
+        args.push("try process")
+        args.push("--provider")
+        args.push("mock")
+        args.push("--script")
+        args.push(script)
+        args.push("--workspace")
+        args.push(dir.path())
+        args.push("--session")
+        args.push(session.clone())
+        args.push("--exec-allowlist")
+        args.push("node")
+        args.push("--json")
+        assert cli_main(args) == 0
+        let log = std.sys.Fs.read_text(session)?
+        assert !log.contains("PERMISSION_CHECK_FAILED")
+        assert log.contains("PERMISSION_DENIED") || log.contains("prompt_denied")
+        assert log.contains("prompt_denied")
+    }
+}
+
+test "D4: chat runs two mock turns, seals on exit, and refuses a sealed resume" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        cli_capture_reset()
+        let dir = std.r#test.TempDir.with_prefix("clh-cli-chat")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = "${dir.path()}/script.json"
+        cli_put(script, "[{\"kind\":\"stream\",\"text\":\"first reply\"},{\"kind\":\"stream\",\"text\":\"second reply\"}]")?
+        let session = "${dir.path()}/chat.jsonl"
+        std.sys.Stdio.Capture.feed_text("hello\n/help\nagain\n/exit\n")
+        let args: Vec<str> = Vec.new()
+        args.push("chat")
+        args.push("--provider")
+        args.push("mock")
+        args.push("--script")
+        args.push(script)
+        args.push("--workspace")
+        args.push(dir.path())
+        args.push("--session")
+        args.push(session.clone())
+        args.push("--yes")
+        args.push("--json")
+        assert cli_main(args) == 0
+        let lines = cli_stdout()?.trim().split("\n")
+        let first = std.json.decode<std.json.Value>(lines[0])?
+        assert (json_field_str(first, "type") ?? "") == "session"
+        let turns: Vec<std.json.Value> = Vec.new()
+        for line in lines {
+            let parsed = std.json.decode<std.json.Value>(line)?
+            if (json_field_str(parsed, "type") ?? "") == "turn" { turns.push(parsed) }
+        }
+        assert turns.len() == 2
+        assert (json_field_str(turns[0], "text") ?? "") == "first reply"
+        assert (json_field_str(turns[1], "text") ?? "") == "second reply"
+        assert (json_field_u64(turns[0], "turn") ?? 0) == 1
+        assert (json_field_u64(turns[1], "turn") ?? 0) == 2
+        let final = cli_last_json(cli_stdout()?)?
+        assert (json_field_str(final, "type") ?? "") == "final"
+        assert json_field_bool(final, "ok") ?? false
+        assert json_field_bool(final, "validationOk") ?? false
+        let log = SessionLog.open(session)?
+        assert log.find("user/input").len() == 2
+        assert log.sealed
+
+        cli_capture_reset()
+        std.sys.Stdio.Capture.feed_text("/exit\n")
+        let resume: Vec<str> = Vec.new()
+        resume.push("chat")
+        resume.push("--resume")
+        resume.push(session)
+        resume.push("--workspace")
+        resume.push(dir.path())
+        resume.push("--provider")
+        resume.push("mock")
+        assert cli_main(resume) == 2
+        assert cli_stderr()?.contains("sealed session")
+    }
+}
+
+test "cli: help lists verify argv and a failed verify exits 1" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        cli_capture_reset()
+        let help: Vec<str> = Vec.new()
+        help.push("--help")
+        assert cli_main(help) == 0
+        assert cli_stdout()?.contains("--verify-argv <json>")
+
+        let dir = std.r#test.TempDir.with_prefix("clh-cli-verify")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = "${dir.path()}/script.json"
+        cli_put(script, "[{\"kind\":\"stream\",\"toolCalls\":[{\"id\":\"w1\",\"name\":\"fs_write\",\"argsRaw\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"bad\\\\n\\\"}\"}]},{\"kind\":\"stream\",\"text\":\"attempt 1\"},{\"kind\":\"stream\",\"text\":\"attempt 2\"},{\"kind\":\"stream\",\"text\":\"giving up\"}]")?
+        cli_capture_reset()
+        let args: Vec<str> = Vec.new()
+        args.push("run")
+        args.push("write a.txt")
+        args.push("--provider")
+        args.push("mock")
+        args.push("--script")
+        args.push(script)
+        args.push("--workspace")
+        args.push(dir.path())
+        args.push("--session")
+        args.push("${dir.path()}/session.jsonl")
+        args.push("--yes")
+        args.push("--verify-argv")
+        args.push("[\"node\",\"-e\",\"process.exit(1)\"]")
+        args.push("--json")
+        assert cli_main(args) == 1
+        let final = cli_last_json(cli_stdout()?)?
+        assert (json_field_str(final, "type") ?? "") == "final"
+        assert !(json_field_bool(final, "ok") ?? true)
+        assert (json_field_u64(final, "exitCode") ?? 0) == 1
+        assert (json_field_str(final, "stopReason") ?? "") == "verify_failed_budget"
+    }
+}
+
+test "cli: max_steps and finishReason length exit 1" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("clh-cli-steps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = "${dir.path()}/script.json"
+        cli_put(script, "[{\"kind\":\"stream\",\"text\":\"hit cap\"}]")?
+        cli_capture_reset()
+        let args: Vec<str> = Vec.new()
+        args.push("run")
+        args.push("hit step cap")
+        args.push("--provider")
+        args.push("mock")
+        args.push("--script")
+        args.push(script)
+        args.push("--workspace")
+        args.push(dir.path())
+        args.push("--session")
+        args.push("${dir.path()}/s.jsonl")
+        args.push("--max-steps")
+        args.push("1")
+        args.push("--json")
+        assert cli_main(args) == 1
+        let final = cli_last_json(cli_stdout()?)?
+        assert (json_field_str(final, "stopReason") ?? "") == "max_steps"
+        assert !(json_field_bool(final, "ok") ?? true)
+
+        let length_script = "${dir.path()}/length.json"
+        cli_put(length_script, "[{\"kind\":\"stream\",\"text\":\"truncated\",\"finishReason\":\"length\"}]")?
+        cli_capture_reset()
+        let length_args: Vec<str> = Vec.new()
+        length_args.push("run")
+        length_args.push("truncated reply")
+        length_args.push("--provider")
+        length_args.push("mock")
+        length_args.push("--script")
+        length_args.push(length_script)
+        length_args.push("--workspace")
+        length_args.push(dir.path())
+        length_args.push("--session")
+        length_args.push("${dir.path()}/length-session.jsonl")
+        length_args.push("--json")
+        assert cli_main(length_args) == 1
+        let length_final = cli_last_json(cli_stdout()?)?
+        assert (json_field_str(length_final, "stopReason") ?? "") == "length"
+        assert !(json_field_bool(length_final, "ok") ?? true)
+    }
+}
+
+test "cli: require-tool keeps the latest process result" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("clh-cli-require")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = "${dir.path()}/script.json"
+
+        cli_put(script, "[{\"kind\":\"stream\",\"toolCalls\":[{\"id\":\"p1\",\"name\":\"process_exec\",\"argsRaw\":\"{\\\"argv\\\":[\\\"node\\\",\\\"-e\\\",\\\"process.exit(7)\\\"]}\"}]},{\"kind\":\"stream\",\"text\":\"done\"}]")?
+        cli_capture_reset()
+        let failed: Vec<str> = Vec.new()
+        failed.push("run")
+        failed.push("check a process")
+        failed.push("--script")
+        failed.push(script.clone())
+        failed.push("--json")
+        failed.push("--workspace")
+        failed.push(dir.path())
+        failed.push("--session")
+        failed.push("${dir.path()}/run-0.jsonl")
+        failed.push("--yes")
+        failed.push("--exec-allowlist")
+        failed.push("node")
+        failed.push("--require-tool")
+        failed.push("process_exec")
+        assert cli_main(failed) == 1
+        let failed_final = cli_last_json(cli_stdout()?)?
+        let failed_checks = json_field(failed_final, "requiredChecks") ?? .Null
+        match failed_checks {
+            .List { items } => {
+                assert items.len() == 1
+                assert (json_field_str(items.get(0), "status") ?? "") == "failed"
+                assert (json_field_u64(items.get(0), "exitCode") ?? 0) == 7
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => assert false,
+        }
+
+        cli_put(script, "[{\"kind\":\"stream\",\"toolCalls\":[{\"id\":\"p1\",\"name\":\"process_exec\",\"argsRaw\":\"{\\\"argv\\\":[\\\"node\\\",\\\"-e\\\",\\\"process.exit(7)\\\"]}\"}]},{\"kind\":\"stream\",\"toolCalls\":[{\"id\":\"p2\",\"name\":\"process_exec\",\"argsRaw\":\"{\\\"argv\\\":[\\\"node\\\",\\\"-e\\\",\\\"process.exit(0)\\\"]}\"}]},{\"kind\":\"stream\",\"text\":\"done\"}]")?
+        cli_capture_reset()
+        let recovered: Vec<str> = Vec.new()
+        recovered.push("run")
+        recovered.push("check a process")
+        recovered.push("--script")
+        recovered.push(script.clone())
+        recovered.push("--json")
+        recovered.push("--workspace")
+        recovered.push(dir.path())
+        recovered.push("--session")
+        recovered.push("${dir.path()}/run-1.jsonl")
+        recovered.push("--yes")
+        recovered.push("--exec-allowlist")
+        recovered.push("node")
+        recovered.push("--require-tool")
+        recovered.push("process_exec")
+        assert cli_main(recovered) == 0
+
+        cli_put(script, "[{\"kind\":\"stream\",\"toolCalls\":[{\"id\":\"p1\",\"name\":\"process_exec\",\"argsRaw\":\"{\\\"argv\\\":[\\\"node\\\",\\\"-e\\\",\\\"process.exit(7)\\\"]}\"}]},{\"kind\":\"stream\",\"text\":\"done\"}]")?
+        cli_capture_reset()
+        let optional: Vec<str> = Vec.new()
+        optional.push("run")
+        optional.push("check a process")
+        optional.push("--script")
+        optional.push(script)
+        optional.push("--json")
+        optional.push("--workspace")
+        optional.push(dir.path())
+        optional.push("--session")
+        optional.push("${dir.path()}/run-2.jsonl")
+        optional.push("--yes")
+        optional.push("--exec-allowlist")
+        optional.push("node")
+        assert cli_main(optional) == 0
+
+        cli_capture_reset()
+        let unknown: Vec<str> = Vec.new()
+        unknown.push("run")
+        unknown.push("check a process")
+        unknown.push("--json")
+        unknown.push("--workspace")
+        unknown.push(dir.path())
+        unknown.push("--session")
+        unknown.push("${dir.path()}/run-3.jsonl")
+        unknown.push("--require-tool")
+        unknown.push("not_a_tool")
+        assert cli_main(unknown) == 2
+        let err = cli_last_json(cli_stdout()?)?
+        assert (json_field_str(err, "type") ?? "") == "error"
+    }
+}
+
+test "cli: a mock run records validationOk" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        cli_capture_reset()
+        let dir = std.r#test.TempDir.with_prefix("clh-cli-valid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let args: Vec<str> = Vec.new()
+        args.push("run")
+        args.push("say hi")
+        args.push("--provider")
+        args.push("mock")
+        args.push("--workspace")
+        args.push(dir.path())
+        args.push("--session")
+        args.push("${dir.path()}/s.jsonl")
+        args.push("--json")
+        assert cli_main(args) == 0
+        let final = cli_last_json(cli_stdout()?)?
+        assert (json_field_str(final, "type") ?? "") == "final"
+        assert json_field_bool(final, "validationOk") ?? false
+    }
+}
+
+test "cli: max-read-bytes caps a single file read" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("clh-cli-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        cli_put("${dir.path()}/a.txt", "alpha-bravo-charlie")?
+        let script = "${dir.path()}/script.json"
+        cli_put(script, "[{\"kind\":\"stream\",\"toolCalls\":[{\"id\":\"r1\",\"name\":\"fs_read\",\"argsRaw\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}]},{\"kind\":\"stream\",\"text\":\"done\"}]")?
+
+        cli_capture_reset()
+        let capped: Vec<str> = Vec.new()
+        capped.push("run")
+        capped.push("read it")
+        capped.push("--provider")
+        capped.push("mock")
+        capped.push("--workspace")
+        capped.push(dir.path())
+        capped.push("--script")
+        capped.push(script.clone())
+        capped.push("--json")
+        capped.push("--session")
+        capped.push("${dir.path()}/capped.jsonl")
+        capped.push("--max-read-bytes")
+        capped.push("4")
+        assert cli_main(capped) == 0
+        let capped_out = cli_stdout()?
+        assert capped_out.contains("\\\"truncated\\\":true") || capped_out.contains("\"truncated\":true")
+        assert !capped_out.contains("alpha-bravo-charlie")
+
+        cli_capture_reset()
+        let open: Vec<str> = Vec.new()
+        open.push("run")
+        open.push("read it")
+        open.push("--provider")
+        open.push("mock")
+        open.push("--workspace")
+        open.push(dir.path())
+        open.push("--script")
+        open.push(script)
+        open.push("--json")
+        open.push("--session")
+        open.push("${dir.path()}/open.jsonl")
+        assert cli_main(open) == 0
+        let open_out = cli_stdout()?
+        assert open_out.contains("alpha-bravo-charlie")
+        assert !open_out.contains("\"truncated\":true")
+    }
+}
+
+test "cli: smoke without a key exits 2" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        cli_capture_reset()
+        let args: Vec<str> = Vec.new()
+        args.push("smoke")
+        let code = cli_main(args)
+        if std.sys.Env.var("CLH_API_KEY") is .None && std.sys.Env.var("OPENAI_API_KEY") is .None {
+            assert code == 2
+            assert cli_stderr()?.contains("live smoke requires CLH_API_KEY or OPENAI_API_KEY")
+        } else {
+            assert code == 1
+        }
+    }
+}

@@ -173,7 +173,7 @@ pub fn before_step(mut rt: Runtime, turn: u64, step: u64, at_turn_boundary: bool
 }
 
 /// One permission gate for every tool side effect.
-pub fn before_tool(mut rt: Runtime, tool: ToolDef, args: std.json.Value, tool_call_id: str) -> PermissionDecision needs { std.sys.Fs } {
+pub fn before_tool(mut rt: Runtime, tool: ToolDef, args: std.json.Value, tool_call_id: str) -> PermissionDecision needs { std.sys.Fs, std.sys.Stdio } {
     rt.permissions.evaluate(mut rt.session, PermissionRequest {
         tool: tool.name.clone(),
         tier: tool.tier,

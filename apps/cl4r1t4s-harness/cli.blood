@@ -1,0 +1,973 @@
+namespace clh
+
+priv const CLI_OK: u8 = 0u8
+priv const CLI_RUN_ERROR: u8 = 1u8
+priv const CLI_USAGE: u8 = 2u8
+priv const CLI_ABORTED: u8 = 130u8
+priv const CLI_VERSION: str = "0.0.1"
+
+priv struct CliFlags {
+    priv words: Vec<str>
+    priv json: bool
+    priv yes: Option<bool>
+    priv auto_write: bool
+    priv auto_exec: bool
+    priv help: bool
+    priv version: bool
+    priv pinned: bool
+    priv skip_repair: bool
+    priv no_seal: bool
+    priv list_tools: bool
+    priv pins: Vec<str>
+    priv require_tools: Vec<str>
+    priv workspace: Option<str>
+    priv provider: Option<str>
+    priv fixture: Option<str>
+    priv script: Option<str>
+    priv session: Option<str>
+    priv resume: Option<str>
+    priv record: Option<str>
+    priv model: Option<str>
+    priv api_key: Option<str>
+    priv base_url: Option<str>
+    priv prompt: Option<str>
+    priv goal: Option<str>
+    priv exec_allowlist: Option<str>
+    priv verify_argv: Option<str>
+    priv sandbox: Option<str>
+    priv out: Option<str>
+    priv now: Option<str>
+    priv max_attempts: Option<u64>
+    priv base_delay_ms: Option<u64>
+    priv context_window: Option<u64>
+    priv compaction_margin: Option<u64>
+    priv recent_turns: Option<u64>
+    priv tool_result_max_bytes: Option<u64>
+    priv max_steps: Option<u64>
+    priv max_continuations: Option<u64>
+    priv max_read_bytes: Option<u64>
+}
+
+priv struct CliFail {
+    priv exit: u8
+    priv code: str
+    priv message: str
+}
+
+priv struct RequiredCheck {
+    priv name: str
+    priv status: str
+    priv exit_code: Option<u64>
+}
+
+priv fn cli_usage(message: str) -> CliFail {
+    CliFail { exit: CLI_USAGE, code: "CLI_USAGE", message: message.clone() }
+}
+
+priv fn cli_flags() -> CliFlags {
+    CliFlags {
+        words: Vec.new(),
+        json: false,
+        yes: .None,
+        auto_write: false,
+        auto_exec: false,
+        help: false,
+        version: false,
+        pinned: false,
+        skip_repair: false,
+        no_seal: false,
+        list_tools: false,
+        pins: Vec.new(),
+        require_tools: Vec.new(),
+        workspace: .None,
+        provider: .None,
+        fixture: .None,
+        script: .None,
+        session: .None,
+        resume: .None,
+        record: .None,
+        model: .None,
+        api_key: .None,
+        base_url: .None,
+        prompt: .None,
+        goal: .None,
+        exec_allowlist: .None,
+        verify_argv: .None,
+        sandbox: .None,
+        out: .None,
+        now: .None,
+        max_attempts: .None,
+        base_delay_ms: .None,
+        context_window: .None,
+        compaction_margin: .None,
+        recent_turns: .None,
+        tool_result_max_bytes: .None,
+        max_steps: .None,
+        max_continuations: .None,
+        max_read_bytes: .None,
+    }
+}
+
+priv fn cli_bool_name(name: str) -> bool {
+    name == "json" || name == "yes" || name == "auto-write" || name == "auto-exec" || name == "help" || name == "version" || name == "pinned" || name == "skip-repair" || name == "no-seal" || name == "list-tools"
+}
+
+priv fn cli_multi_name(name: str) -> bool {
+    name == "pin" || name == "require-tool"
+}
+
+priv fn cli_set_bool(mut flags: CliFlags, name: str, on: bool) {
+    if name == "json" { flags.json = on }
+    if name == "yes" { flags.yes = .Some(on) }
+    if name == "auto-write" { flags.auto_write = on }
+    if name == "auto-exec" { flags.auto_exec = on }
+    if name == "help" { flags.help = on }
+    if name == "version" { flags.version = on }
+    if name == "pinned" { flags.pinned = on }
+    if name == "skip-repair" { flags.skip_repair = on }
+    if name == "no-seal" { flags.no_seal = on }
+    if name == "list-tools" { flags.list_tools = on }
+}
+
+priv fn cli_number(raw: str) -> u64 fails { CliFail } {
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail cli_usage("expected number, got ${raw}"),
+        std.Overflow { .. } => fail cli_usage("expected number, got ${raw}"),
+    }
+}
+
+priv fn cli_set_value(mut flags: CliFlags, name: str, value: str) -> () fails { CliFail } {
+    if name == "workspace" { flags.workspace = .Some(value.clone()); return }
+    if name == "provider" { flags.provider = .Some(value.clone()); return }
+    if name == "fixture" { flags.fixture = .Some(value.clone()); return }
+    if name == "script" { flags.script = .Some(value.clone()); return }
+    if name == "session" { flags.session = .Some(value.clone()); return }
+    if name == "resume" { flags.resume = .Some(value.clone()); return }
+    if name == "record" { flags.record = .Some(value.clone()); return }
+    if name == "model" { flags.model = .Some(value.clone()); return }
+    if name == "api-key" { flags.api_key = .Some(value.clone()); return }
+    if name == "base-url" { flags.base_url = .Some(value.clone()); return }
+    if name == "prompt" { flags.prompt = .Some(value.clone()); return }
+    if name == "goal" { flags.goal = .Some(value.clone()); return }
+    if name == "exec-allowlist" { flags.exec_allowlist = .Some(value.clone()); return }
+    if name == "verify-argv" { flags.verify_argv = .Some(value.clone()); return }
+    if name == "sandbox" { flags.sandbox = .Some(value.clone()); return }
+    if name == "out" { flags.out = .Some(value.clone()); return }
+    if name == "now" { flags.now = .Some(value.clone()); return }
+    if name == "max-attempts" { flags.max_attempts = .Some(cli_number(value)?); return }
+    if name == "base-delay-ms" { flags.base_delay_ms = .Some(cli_number(value)?); return }
+    if name == "context-window" { flags.context_window = .Some(cli_number(value)?); return }
+    if name == "compaction-margin" { flags.compaction_margin = .Some(cli_number(value)?); return }
+    if name == "recent-turns" { flags.recent_turns = .Some(cli_number(value)?); return }
+    if name == "tool-result-max-bytes" { flags.tool_result_max_bytes = .Some(cli_number(value)?); return }
+    if name == "max-steps" { flags.max_steps = .Some(cli_number(value)?); return }
+    if name == "max-continuations" { flags.max_continuations = .Some(cli_number(value)?); return }
+    if name == "max-read-bytes" { flags.max_read_bytes = .Some(cli_number(value)?); return }
+    if name == "pin" { flags.pins.push(value.clone()); return }
+    if name == "require-tool" { flags.require_tools.push(value.clone()); return }
+    fail cli_usage("unknown flag: --${name}")
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> CliFlags fails { CliFail } {
+    let flags = cli_flags()
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        let arg = args[i]
+        if arg == "--" {
+            for j in (i + 1)..args.len() { flags.words.push(args[j].clone()) }
+            break
+        }
+        if !arg.starts_with("--") {
+            flags.words.push(arg.clone())
+            i += 1
+            continue
+        }
+        let body = arg[2..].clone()
+        let name = body.clone()
+        let given: Option<str> = .None
+        if body.contains("=") {
+            let eq = try { body.find("=")? } catch { NotFound { .. } => 0 }
+            name = body[0..eq].clone()
+            given = .Some(body[eq + 1..].clone())
+        }
+        if cli_bool_name(name) {
+            let on = if given is .Some(raw) { raw != "false" } else { true }
+            cli_set_bool(mut flags, name, on)
+            i += 1
+            continue
+        }
+        if given is .Some(raw) {
+            cli_set_value(mut flags, name, raw)?
+            i += 1
+            continue
+        }
+        let next: Option<str> = if i + 1 < args.len() { .Some(args[i + 1].clone()) } else { .None }
+        if next is .None || (next is .Some(text) && text.starts_with("--")) {
+            if cli_multi_name(name) { fail cli_usage("--${name} needs a value") }
+            fail cli_usage("--${name} needs a value")
+        }
+        let value = next ?? ""
+        cli_set_value(mut flags, name, value)?
+        i += 2
+    }
+    flags
+}
+
+priv fn cli_write(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
+}
+
+priv fn cli_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    cli_write("${text}\n")?
+}
+
+priv fn cli_help_text() -> str {
+    let lines: Vec<str> = Vec.new()
+    lines.push("clh — confined coding-agent harness")
+    lines.push("")
+    lines.push("Usage:")
+    lines.push("  clh run \"<prompt>\" [options]            Run one turn with a provider")
+    lines.push("  clh chat [options]                      Interactive multi-turn REPL (same options as run)")
+    lines.push("  clh replay --fixture <file> [options]   Deterministic offline replay + validator")
+    lines.push("  clh validate <session.jsonl> [--json]   Replay-validate a session log")
+    lines.push("  clh scrub <session.jsonl> [--out f] [--now ISO] [--json]")
+    lines.push("  clh tools [--json]                      List tools and permission tiers")
+    lines.push("  clh smoke [--json]                      Live provider smoke test (requires API key)")
+    lines.push("")
+    lines.push("Run options:")
+    lines.push("  --workspace <dir>        Confined workspace root (default cwd)")
+    lines.push("  --provider mock|replay|openai|anthropic")
+    lines.push("  --fixture <file>         Fixture for replay")
+    lines.push("  --script <json>          Scripted mock responses")
+    lines.push("  --session <file>         Session log path (.jsonl)")
+    lines.push("  --resume <file>          Resume an existing session (crash-safe pairing)")
+    lines.push("  --record <file>          Record LLM exchanges into a replay fixture")
+    lines.push("  --yes                    Auto-approve writes (session) and allowed process calls (per call)")
+    lines.push("  --auto-write             Auto-approve workspace writes only")
+    lines.push("  --auto-exec              Auto-approve allowlisted process calls only")
+    lines.push("  --sandbox local|docker   Process seam backend (default local)")
+    lines.push("  --exec-allowlist a,b,c   Per-call process allowlist")
+    lines.push("  --pin <path>             Pin a file into context (repeatable)")
+    lines.push("  --pinned                 Exempt this session's bodies from retention (90d cap)")
+    lines.push("  --context-window <n>     Model effective context window (tokens)")
+    lines.push("  --compaction-margin <n>  Compaction margin (tokens)")
+    lines.push("  --recent-turns <n>       Recent turns kept verbatim by compaction")
+    lines.push("  --tool-result-max-bytes <n>")
+    lines.push("  --max-steps <n>          Step cap per turn")
+    lines.push("  --max-read-bytes <n>     Max bytes any single file read may load (default 2 MiB)")
+    lines.push("  --verify-argv <json>     Post-edit verification argv array")
+    lines.push("  --require-tool <name>    Require latest result from this run to succeed (run/replay, repeatable)")
+    lines.push("  --goal <text>            Goal metadata")
+    lines.push("  --json                   Stream bounded NDJSON events + final record")
+    std.text.join(lines, "\n")
+}
+
+priv fn cli_emit_fail(fail: CliFail, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        let obj = std.json.object()
+        obj.push("type", json_str("error"))
+        obj.push("code", json_str(fail.code))
+        obj.push("message", json_str(fail.message))
+        cli_line(std.json.encode(obj.finish()))?
+    } else {
+        std.sys.Stdio.eprintln("error: ${fail.message}")
+    }
+}
+
+priv fn bound_cli_value(value: std.json.Value, depth: u64) -> std.json.Value {
+    match value {
+        .Str { value: text } => {
+            if text.len() > 512 {
+                let cut = text.floor_char_boundary(512)
+                json_str("${text[0..cut]}…[${text.len()} chars]")
+            } else {
+                json_str(text)
+            }
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            let limit = std.num.min(items.len(), 16)
+            for i in 0..limit { out.push(bound_cli_value(items.get(i), depth + 1)) }
+            if items.len() > 16 { out.push(json_str("…[${items.len()} items]")) }
+            json_list(out)
+        },
+        .Object { keys, values } => {
+            if depth > 5 { return json_str("[object]") }
+            let obj = std.json.object()
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n { obj.push(keys.get(i), bound_cli_value(values.get(i), depth + 1)) }
+            obj.finish()
+        },
+        .Null => .Null,
+        .Bool { .. } => value.clone(),
+        .Number { .. } => value.clone(),
+    }
+}
+
+priv fn bound_cli_event(event: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    match event {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                let key = keys.get(i)
+                if key == "data" {
+                    obj.push(key, bound_cli_value(values.get(i), 0))
+                } else {
+                    obj.push(key, values.get(i))
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => return event.clone(),
+    }
+    obj.finish()
+}
+
+priv fn cli_emit_events(session: SessionLog, from: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let next = from
+    for i in from..session.events.len() {
+        cli_line(std.json.encode(bound_cli_event(session.events[i])))?
+        next = i + 1
+    }
+    next
+}
+
+priv fn cli_session_line(session: SessionLog) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("type", json_str("session"))
+    obj.push("sessionId", json_str(json_field_str(session.header, "sessionId") ?? ""))
+    if session.path is .Some(path) { obj.push("path", json_str(path)) } else { obj.push("path", .Null) }
+    obj.finish()
+}
+
+priv fn cli_joined_prompt(flags: CliFlags) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 1..flags.words.len() { parts.push(flags.words[i].clone()) }
+    let joined = std.text.join(parts, " ")
+    if !joined.is_empty() { return joined }
+    if flags.prompt is .Some(text) { text.clone() } else { "" }
+}
+
+priv fn cli_workspace(flags: CliFlags) -> str {
+    if flags.workspace is .Some(root) { return root.clone() }
+    "."
+}
+
+priv fn cli_split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() { out.push(trimmed.clone()) }
+    }
+    out
+}
+
+priv fn cli_parse_argv(raw: str) -> Vec<str> fails { CliFail } {
+    let decoded = try { std.json.decode<std.json.Value>(raw)? } catch { std.json.Bad { .. } => .Null }
+    if decoded is .List { items } {
+        let out: Vec<str> = Vec.new()
+        for i in 0..items.len() {
+            let item = items.get(i)
+            if item.as_str() is .Some(text) { out.push(text.clone()) } else { fail cli_usage("verify argv must be strings") }
+        }
+        if out.len() == 0 { fail cli_usage("verify argv must be a non-empty array") }
+        return out
+    }
+    let out: Vec<str> = Vec.new()
+    for part in raw.split(" ") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    if out.len() == 0 { fail cli_usage("verify argv is empty") }
+    out
+}
+
+priv fn cli_json_str(value: std.json.Value, camel: str, snake: str) -> Option<str> {
+    if json_field_str(value, camel) is .Some(text) { return .Some(text) }
+    json_field_str(value, snake)
+}
+
+priv fn load_mock_script(path: str) -> Vec<MockItem> needs { std.sys.Fs } fails { CliFail } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail cli_usage("cannot read script ${path}"),
+        std.Malformed { .. } => fail cli_usage("script ${path} is not UTF-8"),
+    }
+    let decoded = try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => fail cli_usage("script ${path} is not JSON") }
+    if !(decoded is .List { .. }) { fail cli_usage("script ${path} must be a JSON array") }
+    let items = match decoded {
+        .List { items: listed } => listed,
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => std.buf.new<std.json.Value>(),
+    }
+    let script: Vec<MockItem> = Vec.new()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let calls: Vec<MockCall> = Vec.new()
+        let listed = json_field(item, "toolCalls") ?? json_field(item, "tool_calls") ?? .Null
+        if listed is .List { items: tool_items } {
+            for j in 0..tool_items.len() {
+                let call = tool_items.get(j)
+                let args_raw = if cli_json_str(call, "argsRaw", "args_raw") is .Some(raw) {
+                    raw
+                } else if json_field(call, "args") is .Some(args) {
+                    std.json.encode(args)
+                } else {
+                    "{}"
+                }
+                calls.push(MockCall {
+                    id: if json_field_str(call, "id") is .Some(id) { .Some(id) } else { .None },
+                    name: json_field_str(call, "name") ?? "",
+                    args_raw,
+                    split: json_field_bool(call, "split") ?? true,
+                })
+            }
+        }
+        let fail_item: Option<MockFail> = .None
+        if json_field(item, "fail") is .Some(raw_fail) {
+            fail_item = .Some(MockFail {
+                code: json_field_str(raw_fail, "code") ?? "LLM_SERVER_ERROR",
+                status: json_field_u64(raw_fail, "status"),
+                message: if json_field_str(raw_fail, "message") is .Some(message) { .Some(message) } else { .None },
+                after_text: json_field_bool(raw_fail, "afterText") ?? json_field_bool(raw_fail, "after_text") ?? false,
+                after_tool_use: json_field_bool(raw_fail, "afterToolUse") ?? json_field_bool(raw_fail, "after_tool_use") ?? false,
+                after_index: if json_field_u64(raw_fail, "afterIndex") is .Some(index) { .Some(index) } else { json_field_u64(raw_fail, "after_index") },
+            })
+        }
+        let usage: Option<LlmUsage> = .None
+        if json_field(item, "usage") is .Some(raw_usage) {
+            usage = .Some(LlmUsage {
+                input_tokens: json_field_u64(raw_usage, "inputTokens") ?? json_field_u64(raw_usage, "input_tokens") ?? 0,
+                output_tokens: json_field_u64(raw_usage, "outputTokens") ?? json_field_u64(raw_usage, "output_tokens") ?? 0,
+                cache_read_tokens: json_field_u64(raw_usage, "cacheReadTokens") ?? json_field_u64(raw_usage, "cache_read_tokens") ?? 0,
+                cache_write_tokens: json_field_u64(raw_usage, "cacheWriteTokens") ?? json_field_u64(raw_usage, "cache_write_tokens") ?? 0,
+            })
+        }
+        script.push(MockItem {
+            kind: json_field_str(item, "kind") ?? "stream",
+            text: if json_field_str(item, "text") is .Some(piece) { .Some(piece) } else { .None },
+            tool_calls: calls,
+            usage,
+            finish_reason: if cli_json_str(item, "finishReason", "finish_reason") is .Some(reason) { .Some(reason) } else { .None },
+            fail: fail_item,
+            summary: if json_field_str(item, "summary") is .Some(summary) { .Some(summary) } else { .None },
+            args_raw: if cli_json_str(item, "argsRaw", "args_raw") is .Some(raw) { .Some(raw) } else { .None },
+            cache_read_tokens: json_field_u64(item, "cacheReadTokens") ?? 0,
+            cache_write_tokens: json_field_u64(item, "cacheWriteTokens") ?? 0,
+        })
+    }
+    script
+}
+
+priv fn cli_runtime_options(flags: CliFlags, provider: str, prompt: str, yes: bool) -> RuntimeOptions needs { std.sys.Fs, std.sys.Stdio } fails { CliFail } {
+    let options = runtime_options(cli_workspace(flags))
+    options.provider = provider.clone()
+    options.session_path = if flags.session is .Some(path) { .Some(path.clone()) } else { .None }
+    options.resume_path = if flags.resume is .Some(path) { .Some(path.clone()) } else { .None }
+    options.fixture_path = if flags.fixture is .Some(path) { .Some(path.clone()) } else { .None }
+    options.record_fixture_path = if flags.record is .Some(path) { .Some(path.clone()) } else { .None }
+    options.model = if flags.model is .Some(name) { .Some(name.clone()) } else { .None }
+    options.api_key = if flags.api_key is .Some(key) { .Some(key.clone()) } else { .None }
+    options.base_url = if flags.base_url is .Some(url) { .Some(url.clone()) } else { .None }
+    options.prompt = if prompt.is_empty() { .None } else { .Some(prompt.clone()) }
+    options.goal = if flags.goal is .Some(goal) { .Some(goal.clone()) } else { .None }
+    options.pinned = flags.pinned
+    options.pinned_files = {
+        let pins: Vec<str> = Vec.new()
+        for pin in flags.pins { pins.push(pin.clone()) }
+        pins
+    }
+    options.skip_repair = flags.skip_repair
+    options.context_window = flags.context_window
+    options.compaction_margin = flags.compaction_margin
+    options.recent_turns = flags.recent_turns
+    options.tool_result_max_bytes = flags.tool_result_max_bytes
+    options.max_steps = flags.max_steps
+    options.max_continuations = flags.max_continuations
+    options.max_read_bytes = flags.max_read_bytes
+    options.max_attempts = flags.max_attempts
+    options.base_delay_ms = flags.base_delay_ms
+    options.sandbox = if flags.sandbox is .Some(name) { .Some(name.clone()) } else { .None }
+    if flags.exec_allowlist is .Some(raw) { options.exec_allowlist = .Some(cli_split_csv(raw)) }
+    if flags.verify_argv is .Some(raw) { options.verify_argv = .Some(cli_parse_argv(raw)?) }
+    if flags.script is .Some(path) { options.script = load_mock_script(path)? }
+    options.approval = PromptScript {
+        choices: Vec.new(),
+        fail_message: .None,
+        calls: 0,
+        yes,
+        auto_write: flags.auto_write,
+        auto_exec: flags.auto_exec,
+        interactive: std.sys.Stdio.is_tty(0),
+        stdin_rest: "",
+        stdin_eof: false,
+    }
+    options
+}
+
+priv fn cli_failed_stop(reason: str) -> bool {
+    reason == "verify_failed_budget" || reason == "verify_failed_rolled_back" || reason == "max_steps" || reason == "max_steps_rolled_back" || reason == "length"
+}
+
+priv fn cli_abort_stop(reason: str) -> bool {
+    reason == "aborted" || reason == "aborted_rolled_back"
+}
+
+priv fn cli_run_exit(result: TurnResult) -> u8 {
+    if cli_abort_stop(result.stop_reason) { return CLI_ABORTED }
+    if !result.ok || cli_failed_stop(result.stop_reason) { return CLI_RUN_ERROR }
+    CLI_OK
+}
+
+priv fn cli_known_tool(name: str) -> bool fails { CliFail } {
+    let tools = try { create_tool_registry()? } catch { Error { message, .. } => fail CliFail { exit: CLI_RUN_ERROR, code: "RUNTIME_ERROR", message: message.clone() } }
+    for known in tools.names() {
+        if known == name { return true }
+    }
+    false
+}
+
+priv fn cli_require_names(flags: CliFlags) -> Vec<str> fails { CliFail } {
+    let names: Vec<str> = Vec.new()
+    for name in flags.require_tools {
+        if !cli_known_tool(name)? { fail cli_usage("--require-tool expects a known tool; got ${name}") }
+        let seen = false
+        for existing in names {
+            if existing == name { seen = true }
+        }
+        if !seen { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn cli_command_failed(data: std.json.Value) -> bool {
+    let meta = json_field(data, "meta") ?? .Null
+    let command = json_field(meta, "command") ?? .Null
+    if json_field(command, "exitCode") is .None && json_field(data, "meta") is .None { return false }
+    if json_field(meta, "command") is .None { return false }
+    let exit_code = json_field_u64(command, "exitCode")
+    let timed_out = json_field_bool(command, "timedOut") ?? false
+    let aborted = json_field_bool(command, "aborted") ?? false
+    timed_out || aborted || exit_code is .None || (exit_code is .Some(code) && code != 0)
+}
+
+priv fn cli_required_checks(session: SessionLog, names: Vec<str>) -> Vec<RequiredCheck> {
+    let checks: Vec<RequiredCheck> = Vec.new()
+    for name in names {
+        checks.push(RequiredCheck { name: name.clone(), status: "missing", exit_code: .None })
+    }
+    for event in session.find("tool/result") {
+        let data = json_field(event, "data") ?? .Null
+        let tool = json_field_str(data, "name") ?? ""
+        for i in 0..checks.len() {
+            if checks[i].name != tool { continue }
+            let denied = json_field_bool(data, "denied") ?? false
+            let is_error = json_field_bool(data, "isError") ?? false
+            let aborted = json_field_bool(data, "aborted") ?? false
+            let failed = denied || is_error || aborted || cli_command_failed(data)
+            let status = if denied { "denied" } else if failed { "failed" } else { "passed" }
+            let command = json_field(json_field(data, "meta") ?? .Null, "command") ?? .Null
+            checks[i] = RequiredCheck { name: tool.clone(), status, exit_code: json_field_u64(command, "exitCode") }
+        }
+    }
+    checks
+}
+
+priv fn cli_checks_json(checks: Vec<RequiredCheck>) -> std.json.Value {
+    let rows: Vec<std.json.Value> = Vec.new()
+    for check in checks {
+        let row = std.json.object()
+        row.push("name", json_str(check.name))
+        row.push("status", json_str(check.status))
+        row.push("exitCode", json_opt_u64(check.exit_code))
+        rows.push(row.finish())
+    }
+    json_list(rows)
+}
+
+priv fn cli_last_verify(session: SessionLog) -> Option<std.json.Value> {
+    let last = session.last_of_type("verify/result") ?? return .None
+    let data = json_field(last, "data") ?? .Null
+    let obj = std.json.object()
+    obj.push("status", json_str(if json_field_bool(data, "ok") ?? false { "passed" } else { "failed" }))
+    obj.push("exitCode", json_field(data, "exitCode") ?? .Null)
+    obj.push("attempt", json_field(data, "attempt") ?? .Null)
+    .Some(obj.finish())
+}
+
+priv struct CliRun {
+    priv provider: str
+    priv prompt: str
+    priv yes: bool
+    priv assert_exhausted: bool
+    priv seal: bool
+}
+
+priv fn run_cli_command(flags: CliFlags, run: CliRun) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { CliFail, std.sys.IoError } {
+    let provider = run.provider.clone()
+    let prompt = run.prompt.clone()
+    let yes = run.yes
+    let assert_exhausted = run.assert_exhausted
+    let seal = run.seal
+    if prompt.is_empty() && provider != "replay" { fail cli_usage("missing prompt (usage: clh run \"prompt\")") }
+    let required = cli_require_names(flags)?
+    let options = cli_runtime_options(flags, provider, prompt, yes)?
+    options.assert_fixture_exhausted = assert_exhausted
+    let text = if prompt.is_empty() {
+        if options.fixture_path is .Some(path) {
+            let fixture = try { load_fixture(path)? } catch { LlmError { message, code, .. } => fail CliFail { exit: CLI_RUN_ERROR, code: code.clone(), message: message.clone() } }
+            json_field_str(fixture.header, "prompt") ?? ""
+        } else {
+            ""
+        }
+    } else {
+        prompt.clone()
+    }
+    if text.is_empty() && provider != "replay" { fail cli_usage("missing prompt (usage: clh run \"prompt\")") }
+    let rt = try { create_runtime(options)? } catch { Error { code, message, .. } => fail CliFail { exit: CLI_RUN_ERROR, code: code.clone(), message: message.clone() } }
+    if flags.json {
+        cli_line(std.json.encode(cli_session_line(rt.session)))?
+    }
+    let run_opts = run_options(text)
+    run_opts.seal = seal && !flags.no_seal
+    let driven = try {
+        rt.run(run_opts)?
+    } catch {
+        Error { code, message, .. } => {
+            cli_emit_fail(CliFail { exit: CLI_RUN_ERROR, code: code.clone(), message: message.clone() }, flags.json)?
+            return CLI_RUN_ERROR
+        },
+    }
+    rt = driven.runtime
+    let result = driven.result
+    if flags.json { let _ = cli_emit_events(rt.session, 0)? }
+    let validation = rt.session.validate(ValidateOptions {})
+    let checks = cli_required_checks(rt.session, required)
+    let run_exit = cli_run_exit(result)
+    let unsatisfied = false
+    for check in checks {
+        if check.status != "passed" { unsatisfied = true }
+    }
+    let exit = if run_exit != CLI_OK { run_exit } else if !validation.ok || unsatisfied { CLI_RUN_ERROR } else { CLI_OK }
+    if flags.json {
+        let final = std.json.object()
+        final.push("type", json_str("final"))
+        final.push("ok", json_bool(exit == CLI_OK))
+        final.push("exitCode", json_u64(exit.to_u64()))
+        final.push("sessionId", json_str(json_field_str(rt.session.header, "sessionId") ?? ""))
+        if rt.session.path is .Some(path) { final.push("sessionPath", json_str(path)) } else { final.push("sessionPath", .Null) }
+        final.push("text", json_str(result.text))
+        final.push("stopReason", json_str(result.stop_reason))
+        final.push("steps", json_u64(result.steps))
+        final.push("validationOk", json_bool(validation.ok))
+        final.push("requiredChecks", cli_checks_json(checks))
+        if cli_last_verify(rt.session) is .Some(verification) {
+            final.push("verification", verification)
+        } else if flags.verify_argv is .Some(_) {
+            let missing = std.json.object()
+            missing.push("status", json_str("not_run"))
+            missing.push("exitCode", .Null)
+            final.push("verification", missing.finish())
+        } else {
+            final.push("verification", .Null)
+        }
+        cli_line(std.json.encode(final.finish()))?
+    } else {
+        if !result.text.is_empty() {
+            cli_line(result.text)?
+        }
+        if !validation.ok {
+            let messages: Vec<str> = Vec.new()
+            for err in validation.errors { messages.push(err.message.clone()) }
+            std.sys.Stdio.eprintln("validation failed: ${std.text.join(messages, "; ")}")
+        }
+        for check in checks {
+            if check.status != "passed" { std.sys.Stdio.eprintln("required tool ${check.name}: ${check.status}") }
+        }
+        if result.error_code is .Some(code) {
+            std.sys.Stdio.eprintln("error: ${code}: ${result.error_message ?? ""}")
+        }
+    }
+    exit
+}
+
+priv fn replay_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { CliFail, std.sys.IoError } {
+    if flags.fixture is .None { fail cli_usage("replay requires --fixture <path>") }
+    let yes = flags.yes ?? true
+    run_cli_command(flags, CliRun { provider: "replay", prompt: cli_joined_prompt(flags), yes, assert_exhausted: true, seal: true })?
+}
+
+priv fn read_cli_session(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { CliFail } {
+    let log = try { SessionLog.open(path)? } catch { Error { message, .. } => fail cli_usage(message) }
+    log.entries()
+}
+
+priv fn cli_session_arg(flags: CliFlags) -> str fails { CliFail } {
+    if flags.words.len() > 1 { return flags.words[1].clone() }
+    if flags.session is .Some(path) { return path.clone() }
+    fail cli_usage("missing session path")
+}
+
+priv fn report_json(report: ValidateReport) -> std.json.Value {
+    let checks: Vec<std.json.Value> = Vec.new()
+    for check in report.checks {
+        let row = std.json.object()
+        row.push("seq", json_u64(check.seq))
+        row.push("kind", json_str(check.kind))
+        row.push("ok", json_bool(check.ok))
+        row.push("expected", json_opt_str(check.expected))
+        row.push("actual", json_opt_str(check.actual))
+        checks.push(row.finish())
+    }
+    let errors: Vec<std.json.Value> = Vec.new()
+    for err in report.errors {
+        let row = std.json.object()
+        row.push("message", json_str(err.message))
+        row.push("seq", json_opt_u64(err.seq))
+        row.push("expected", json_opt_str(err.expected))
+        row.push("actual", json_opt_str(err.actual))
+        errors.push(row.finish())
+    }
+    let obj = std.json.object()
+    obj.push("ok", json_bool(report.ok))
+    obj.push("checks", json_list(checks))
+    obj.push("errors", json_list(errors))
+    obj.finish()
+}
+
+priv fn validate_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliFail, std.sys.IoError } {
+    let entries = read_cli_session(cli_session_arg(flags)?)?
+    let report = validate_replay(entries, ValidateOptions {})
+    if flags.json {
+        cli_line(std.json.encode(report_json(report)))?
+    } else {
+        let summary = if report.ok { "OK (${report.checks.len()} checks)" } else { "FAILED (${report.errors.len()} errors)" }
+        cli_line(summary)?
+        if !report.ok {
+            for err in report.errors { std.sys.Stdio.eprintln("- ${err.message}") }
+        }
+    }
+    if report.ok { CLI_OK } else { CLI_RUN_ERROR }
+}
+
+priv fn cli_now_ms(flags: CliFlags) -> i64 needs { std.sys.Clock } fails { CliFail } {
+    if flags.now is .Some(raw) {
+        let ts = try { std.time.parse_rfc3339(raw)? } catch { std.Malformed { .. } => fail cli_usage("invalid --now: ${raw}") }
+        return ts.ns / 1000000
+    }
+    std.sys.Clock.wall().ns / 1000000
+}
+
+priv fn scrub_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CliFail, std.sys.IoError } {
+    let entries = read_cli_session(cli_session_arg(flags)?)?
+    let pinned: Option<bool> = if flags.pinned { .Some(true) } else { .None }
+    let result = try { apply_retention(entries, cli_now_ms(flags)?, pinned)? } catch {
+        Error { message, .. } => fail CliFail { exit: CLI_RUN_ERROR, code: "RUNTIME_ERROR", message: message.clone() },
+        CliFail { exit, code, message } => fail CliFail { exit, code, message },
+    }
+    if flags.out is .Some(path) {
+        let lines: Vec<str> = Vec.new()
+        for entry in result.entries { lines.push(std.json.encode(entry)) }
+        let text = "${std.text.join(lines, "\n")}\n"
+        try { std.sys.write_text(path, text)? } catch { std.sys.IoError { .. } => fail CliFail { exit: CLI_RUN_ERROR, code: "RUNTIME_ERROR", message: "cannot write ${path}" } }
+    }
+    if flags.json {
+        let summary = std.json.object()
+        summary.push("scrubbedStreams", json_u64(result.summary.scrubbed_streams))
+        summary.push("scrubbedToolResults", json_u64(result.summary.scrubbed_tool_results))
+        summary.push("scrubbedSnapshotToolResults", json_u64(result.summary.scrubbed_snapshot_tool_results))
+        summary.push("expiredSkeleton", json_u64(result.summary.expired_skeleton))
+        summary.push("rehashed", json_u64(result.summary.rehashed))
+        summary.push("pinExpired", json_bool(result.summary.pin_expired))
+        let obj = std.json.object()
+        obj.push("ok", json_bool(true))
+        obj.push("summary", summary.finish())
+        if flags.out is .Some(path) { obj.push("out", json_str(path)) } else { obj.push("out", .Null) }
+        cli_line(std.json.encode(obj.finish()))?
+    } else {
+        cli_line("scrubbed ${result.summary.scrubbed_streams} raw streams, ${result.summary.scrubbed_tool_results} tool results; pinExpired=${result.summary.pin_expired}")?
+    }
+    CLI_OK
+}
+
+priv fn tools_cli_command(flags: CliFlags) -> u8 needs { std.sys.Stdio } fails { CliFail, std.sys.IoError } {
+    let registry = try { create_tool_registry()? } catch { Error { message, .. } => fail CliFail { exit: CLI_RUN_ERROR, code: "RUNTIME_ERROR", message: message.clone() } }
+    if flags.json {
+        let rows: Vec<std.json.Value> = Vec.new()
+        for tool in registry.tools {
+            let row = std.json.object()
+            row.push("name", json_str(tool.name))
+            row.push("tier", json_str(tool.tier.name()))
+            row.push("description", json_str(tool.description))
+            rows.push(row.finish())
+        }
+        cli_line(std.json.encode(json_list(rows)))?
+    } else {
+        for tool in registry.tools {
+            cli_line("${tool.name}\t${tool.tier.name()}\t${tool.description}")?
+        }
+    }
+    CLI_OK
+}
+
+priv fn chat_exit_line(line: str) -> bool {
+    let cmd = std.text.ascii_lower_str(line.trim())
+    cmd == "/exit" || cmd == "/quit" || cmd == "/q"
+}
+
+priv fn chat_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { CliFail, std.sys.IoError } {
+    if flags.resume is .Some(path) {
+        let log = try { SessionLog.open(path)? } catch { Error { message, .. } => fail cli_usage(message) }
+        if log.sealed { fail cli_usage("cannot resume a sealed session") }
+    }
+    let provider = flags.provider ?? "mock"
+    let yes = flags.yes ?? false
+    let options = cli_runtime_options(flags, provider, "", yes)?
+    let rt = try { create_runtime(options)? } catch { Error { code, message, .. } => fail CliFail { exit: CLI_RUN_ERROR, code: code.clone(), message: message.clone() } }
+    let emitted: u64 = 0
+    if flags.json {
+        cli_line(std.json.encode(cli_session_line(rt.session)))?
+    } else if std.sys.Stdio.is_tty(0) {
+        let path = rt.session.path ?? ""
+        std.sys.Stdio.eprintln("clh chat  session ${path}")
+        std.sys.Stdio.eprintln("chat commands: /help  /session  /exit  /quit")
+    }
+    let last_ok = true
+    loop {
+        if std.sys.Stdio.is_tty(0) && !flags.json { std.sys.Stdio.eprintln("clh> ") }
+        let line = read_prompt_line(mut rt.prompt) ?? break
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if chat_exit_line(text) { break }
+        if text == "/help" {
+            if !flags.json { std.sys.Stdio.eprintln("chat commands: /help  /session  /exit  /quit") }
+            continue
+        }
+        if text == "/session" {
+            if flags.json {
+                cli_line(std.json.encode(cli_session_line(rt.session)))?
+            } else {
+                let path = rt.session.path ?? ""
+                cli_line(path)?
+            }
+            continue
+        }
+        let turned = try {
+            run_turn(move rt, text, false)?
+        } catch {
+            Error { code, message, .. } => fail CliFail { exit: CLI_RUN_ERROR, code: code.clone(), message: message.clone() },
+        }
+        rt = turned.0
+        let result = turned.1
+        last_ok = cli_run_exit(result) == CLI_OK
+        if flags.json {
+            emitted = cli_emit_events(rt.session, emitted)?
+            let turn = std.json.object()
+            turn.push("type", json_str("turn"))
+            turn.push("ok", json_bool(last_ok))
+            turn.push("text", json_str(result.text))
+            turn.push("stopReason", json_str(result.stop_reason))
+            turn.push("steps", json_u64(result.steps))
+            turn.push("turn", json_u64(result.turn))
+            cli_line(std.json.encode(turn.finish()))?
+        } else {
+            if !result.text.is_empty() {
+                cli_line(result.text)?
+            }
+            if result.error_code is .Some(code) {
+                std.sys.Stdio.eprintln("error: ${code}: ${result.error_message ?? ""}")
+            }
+        }
+    }
+    if !rt.session.sealed {
+        let now = rt.now.clone()
+        let _ = try { rt.session.seal(now)? } catch { Error { code, message, .. } => fail CliFail { exit: CLI_RUN_ERROR, code: code.clone(), message: message.clone() } }
+    }
+    if flags.json { let _ = cli_emit_events(rt.session, emitted)? }
+    let validation = rt.session.validate(ValidateOptions {})
+    let ok = last_ok && validation.ok
+    if flags.json {
+        let final = std.json.object()
+        final.push("type", json_str("final"))
+        final.push("ok", json_bool(ok))
+        final.push("sessionId", json_str(json_field_str(rt.session.header, "sessionId") ?? ""))
+        if rt.session.path is .Some(path) { final.push("sessionPath", json_str(path)) } else { final.push("sessionPath", .Null) }
+        final.push("validationOk", json_bool(validation.ok))
+        cli_line(std.json.encode(final.finish()))?
+    } else if !validation.ok {
+        let messages: Vec<str> = Vec.new()
+        for err in validation.errors { messages.push(err.message.clone()) }
+        std.sys.Stdio.eprintln("validation failed: ${std.text.join(messages, "; ")}")
+    }
+    if ok { CLI_OK } else { CLI_RUN_ERROR }
+}
+
+priv fn smoke_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let probe = runtime_options(cli_workspace(flags))
+    probe.provider = "openai"
+    let config = load_config(probe)
+    if config.api_key is .None {
+        std.sys.Stdio.eprintln("live smoke requires CLH_API_KEY or OPENAI_API_KEY")
+        return CLI_USAGE
+    }
+    std.sys.Stdio.eprintln("live smoke requires a wired HTTP provider")
+    CLI_RUN_ERROR
+}
+
+/// Parse argv (without the program name), run one command, and return the process exit code.
+pub fn cli_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let flags = try { parse_cli_args(args)? } catch { CliFail { exit, code, message } => {
+        try { cli_emit_fail(CliFail { exit, code, message }, false)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: cannot write output") }
+        return exit
+    } }
+    let command = if flags.words.len() > 0 {
+        flags.words[0].clone()
+    } else if flags.version {
+        "version"
+    } else if flags.help {
+        "help"
+    } else {
+        ""
+    }
+    let json = flags.json
+    let outcome: Option<u8> = try {
+        if flags.require_tools.len() > 0 && command != "run" && command != "replay" {
+            fail cli_usage("--require-tool is supported by run and replay only")
+        }
+        if flags.list_tools && command == "" {
+            .Some(tools_cli_command(flags)?)
+        } else if command == "version" {
+            cli_line("clh ${CLI_VERSION}")?
+            .Some(CLI_OK)
+        } else if command == "help" || command == "" {
+            cli_line(cli_help_text())?
+            .Some(CLI_OK)
+        } else if command == "run" {
+            let provider = if flags.provider is .Some(name) { name.clone() } else { "mock" }
+            let yes = flags.yes ?? false
+            .Some(run_cli_command(flags, CliRun { provider, prompt: cli_joined_prompt(flags), yes, assert_exhausted: false, seal: true })?)
+        } else if command == "chat" {
+            .Some(chat_cli_command(flags)?)
+        } else if command == "replay" {
+            .Some(replay_cli_command(flags)?)
+        } else if command == "validate" {
+            .Some(validate_cli_command(flags)?)
+        } else if command == "scrub" {
+            .Some(scrub_cli_command(flags)?)
+        } else if command == "tools" {
+            .Some(tools_cli_command(flags)?)
+        } else if command == "smoke" {
+            .Some(smoke_cli_command(flags))
+        } else {
+            fail cli_usage("unknown command: ${command}")
+        }
+    } catch {
+        CliFail { exit, code, message } => {
+            try { cli_emit_fail(CliFail { exit, code, message }, json)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: cannot write output") }
+            return exit
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot write output")
+            return CLI_RUN_ERROR
+        },
+    }
+    outcome ?? CLI_RUN_ERROR
+}

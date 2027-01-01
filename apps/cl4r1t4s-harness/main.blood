@@ -1,10 +1,7 @@
 namespace clh
 
-pub fn main() -> u8 fails { std.sys.IoError } {
+pub fn main() -> u8 {
     provide { std.sys.Host } {
-        std.sys.Stdio.write_out(
-            "clh 0.0.1 (Blood): corpus library, tool registry, permissions, session JSONL, LLM seam, and turn loop; run blood test apps/cl4r1t4s-harness/\n",
-        )?
+        cli_main(std.os.args())
     }
-    0u8
 }

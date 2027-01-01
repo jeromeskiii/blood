@@ -204,6 +204,7 @@ pub fn create_runtime(move options: RuntimeOptions) -> Runtime needs { std.sys.F
     let inner = open_inner(options, config, tools_hash.clone())?
     let retry = RetryLlm.wrap(inner)
     if options.max_attempts is .Some(n) { retry.max_attempts = n }
+    if options.base_delay_ms is .Some(n) { retry.base_delay_ms = n }
     retry.sleep_live = false
     if session.find("system").len() == 0 {
         let data = std.json.object()
@@ -254,6 +255,12 @@ pub fn create_runtime(move options: RuntimeOptions) -> Runtime needs { std.sys.F
             choices: options.approval.choices,
             fail_message: if options.approval.fail_message is .Some(message) { .Some(message.clone()) } else { .None },
             calls: options.approval.calls,
+            yes: options.approval.yes,
+            auto_write: options.approval.auto_write,
+            auto_exec: options.approval.auto_exec,
+            interactive: options.approval.interactive,
+            stdin_rest: options.approval.stdin_rest.clone(),
+            stdin_eof: options.approval.stdin_eof,
         },
         compaction,
         hooks,
@@ -277,7 +284,7 @@ pub struct FinishedTurn {
 }
 
 /// Run one turn, optionally write a recorded fixture, and seal unless asked not to.
-pub fn Runtime.run(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Runtime.run(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
     let turned = run_turn(move rt, options.text, options.aborted)?
     rt = turned.0
     let result = turned.1

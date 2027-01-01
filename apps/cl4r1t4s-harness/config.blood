@@ -67,6 +67,8 @@ pub struct RuntimeOptions {
     pub skip_repair: bool
     pub assert_fixture_exhausted: bool
     pub max_attempts: Option<u64>
+    pub base_delay_ms: Option<u64>
+    pub sandbox: Option<str>
 }
 
 /// Defaults for a mock runtime rooted at `workspace_root`.
@@ -102,6 +104,8 @@ pub fn runtime_options(workspace_root: str) -> RuntimeOptions {
         skip_repair: false,
         assert_fixture_exhausted: false,
         max_attempts: .None,
+        base_delay_ms: .None,
+        sandbox: .None,
     }
 }
 
@@ -228,7 +232,7 @@ pub fn load_config(options: RuntimeOptions) -> Config needs { std.sys.Env, std.s
         goal: clone_config_text(options.goal),
         pinned: options.pinned,
         pinned_files: copy_config_strings(options.pinned_files),
-        sandbox: env_or("CLH_SANDBOX", "local"),
+        sandbox: if options.sandbox is .Some(name) { name.clone() } else { env_or("CLH_SANDBOX", "local") },
         max_read_bytes: options.max_read_bytes ?? 2097152,
     }
 }

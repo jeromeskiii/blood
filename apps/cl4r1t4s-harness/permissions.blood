@@ -14,6 +14,12 @@ pub struct PromptScript {
     pub choices: Vec<PromptChoice>
     pub fail_message: Option<str> = .None
     pub calls: u64 = 0u64
+    pub yes: bool = false
+    pub auto_write: bool = false
+    pub auto_exec: bool = false
+    pub interactive: bool = false
+    pub stdin_rest: str = ""
+    pub stdin_eof: bool = false
 }
 
 pub struct PermissionDecision {
@@ -47,9 +53,65 @@ pub fn PromptScript.failing(message: str) -> PromptScript {
     PromptScript { choices: Vec.new(), fail_message: .Some(message.clone()) }
 }
 
-priv fn PromptScript.next(mut script: PromptScript) -> PromptChoice fails { Error } {
+/// Read one stdin line, keeping any bytes after the newline for the next caller.
+priv fn read_prompt_line(mut script: PromptScript) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        if script.stdin_rest.contains("\n") {
+            let parts = script.stdin_rest.split("\n")
+            let line = parts[0].clone()
+            let rest = ""
+            for i in 1..parts.len() {
+                if i > 1 { rest.push("\n") }
+                rest.push(parts[i])
+            }
+            script.stdin_rest = rest
+            let trimmed = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line }
+            return .Some(trimmed)
+        }
+        if script.stdin_eof {
+            if script.stdin_rest.is_empty() { return .None }
+            let line = script.stdin_rest.clone()
+            script.stdin_rest = ""
+            return .Some(line)
+        }
+        let buf = std.bytes.Bytes.new()
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            script.stdin_eof = true
+            continue
+        }
+        let chunk = try { buf.view_of().to_str()? } catch { std.Malformed { .. } => return .None }
+        script.stdin_rest.push(chunk)
+    }
+}
+
+priv fn interactive_choice(mut script: PromptScript, request: PermissionRequest) -> PromptChoice needs { std.sys.Stdio } {
+    let target = if request.tier is .Write {
+        let path = json_field_str(request.args, "path") ?? "."
+        "write ${path} (${request.tool})"
+    } else {
+        let argv = json_field(request.args, "argv") ?? .Null
+        let joined = std.json.encode(argv)
+        "${request.tier.name()} call: ${joined}"
+    }
+    std.sys.Stdio.eprintln("Approve ${target}? [y]once [a]lways [p]ath [n]o: ")
+    let answer = (read_prompt_line(mut script) ?? "").trim()
+    let lower = std.text.ascii_lower_str(answer)
+    if lower == "y" || lower == "yes" { return .AllowOnce }
+    if lower == "a" || lower == "always" {
+        if request.tier is .Write { return .AllowTool }
+        return .AllowOnce
+    }
+    if lower == "p" || lower == "path" { return .AllowPath }
+    .Deny
+}
+
+priv fn PromptScript.next(mut script: PromptScript, request: PermissionRequest) -> PromptChoice needs { std.sys.Stdio } fails { Error } {
     script.calls += 1
     if script.fail_message is .Some(message) { fail io_error(message) }
+    if request.tier is .Write && (script.yes || script.auto_write) { return .AllowTool }
+    if request.tier is .Process && (script.yes || script.auto_exec) { return .AllowOnce }
+    if script.interactive && std.sys.Stdio.is_tty(0) { return interactive_choice(mut script, request) }
     if script.choices.len() == 0 { return .Deny }
     let idx = script.calls - 1
     if idx < script.choices.len() { return script.choices[idx] }
@@ -188,7 +250,7 @@ priv fn extra_argv(argv: Option<Vec<str>>, replay: bool) -> std.json.Value {
 }
 
 /// Evaluate one tool call. Failure default is deny; the decision is always logged.
-pub fn PermissionPolicy.evaluate(policy: PermissionPolicy, mut log: SessionLog, request: PermissionRequest, mut prompt: PromptScript, now: str) -> PermissionDecision needs { std.sys.Fs } {
+pub fn PermissionPolicy.evaluate(policy: PermissionPolicy, mut log: SessionLog, request: PermissionRequest, mut prompt: PromptScript, now: str) -> PermissionDecision needs { std.sys.Fs, std.sys.Stdio } {
     let hash = request.args_hash ?? hash_value(request.args)
     let tier_name = request.tier.name()
     let outcome = try {
@@ -221,7 +283,7 @@ pub fn PermissionPolicy.evaluate(policy: PermissionPolicy, mut log: SessionLog, 
     outcome
 }
 
-priv fn evaluate_inner(policy: PermissionPolicy, mut log: SessionLog, request: PermissionRequest, mut prompt: PromptScript, hash: str, now: str) -> PermissionDecision needs { std.sys.Fs } fails { Error } {
+priv fn evaluate_inner(policy: PermissionPolicy, mut log: SessionLog, request: PermissionRequest, mut prompt: PromptScript, hash: str, now: str) -> PermissionDecision needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     let name = request.tool.clone()
     let tier_name = request.tier.name()
     if request.tier is .Readonly {
@@ -236,7 +298,7 @@ priv fn evaluate_inner(policy: PermissionPolicy, mut log: SessionLog, request: P
         if path_allowed(grants, name, path) {
             return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "session_path_grant", extra_path(path), now)?
         }
-        let choice = prompt.next()?
+        let choice = prompt.next(request)?
         if choice is .AllowTool {
             let grant = std.json.object()
             grant.push("kind", json_str("tool"))
@@ -298,7 +360,7 @@ priv fn evaluate_inner(policy: PermissionPolicy, mut log: SessionLog, request: P
     if recorded {
         return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "recorded_approval", extra_argv(argv, true), now)?
     }
-    let choice = prompt.next()?
+    let choice = prompt.next(request)?
     let allow = choice is .AllowOnce || choice is .Allow || choice is .AllowTool
     let approval = std.json.object()
     approval.push("toolCallId", json_str(request.tool_call_id))

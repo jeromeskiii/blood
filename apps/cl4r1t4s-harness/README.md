@@ -10,12 +10,13 @@ Native Blood port of the **CL4R1T4S** harness domain layer (`cl-corpus` from [cl
 - **Done:** tool registry (schema validation, frozen sorted definitions), builtin `fs_*` / `process_exec` / `cl_*` tools including a single `cl_tool_defs`, confined glob/edit/grep, local process allowlist, and permission policy (`registry_tests.blood`).
 - **Done:** LLM seam — typed errors and classification, jittered retry, JSONL fixture load/replay/record, scripted mock adapter, and OpenAI/Anthropic adapters over injected HTTP replies (`llm_tests.blood`). Live TLS is not wired in this slice.
 - **Done:** turn loop and runtime — config/secrets redaction, compaction, hooks (permission gate, spill, verify), `run_turn`, and `create_runtime` including resume repair and week1 fixture replay (`loop_tests.blood`). Docker sandbox and RTK rewrite are later.
-- **Next:** CLI (`run`, `replay`, `validate`, `scrub`).
+- **Done:** CLI — `run`, `chat`, `replay`, `validate`, `scrub`, `tools`, and `smoke`, with `--json` NDJSON, approval flags, and exit codes (`cli_tests.blood`). Live TLS HTTP, Docker, and RTK are later. Smoke without a key exits 2; with a key it stops because live HTTP is not wired.
 
 ## Commands
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood test apps/cl4r1t4s-harness/
-blood run clh.main   # stub banner until CLI lands
+blood run clh.main -- --help
+blood run clh.main -- replay --fixture apps/cl4r1t4s-harness/fixtures/week1-hello.jsonl --workspace /tmp/clh-week1 --session /tmp/clh-week1/session.jsonl --yes
 ```

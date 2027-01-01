@@ -224,7 +224,7 @@ priv fn repair_call(mut rt: Runtime, call: CollectedCall, errors: Vec<SchemaErro
 }
 
 /// Run one user turn to a stop decision.
-pub fn run_turn(move rt: Runtime, text: str, aborted: bool) -> (Runtime, TurnResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn run_turn(move rt: Runtime, text: str, aborted: bool) -> (Runtime, TurnResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
     let turn = next_turn(rt.session)
     let begin = std.json.object()
     begin.push("turn", json_u64(turn))

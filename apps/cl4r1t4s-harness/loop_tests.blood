@@ -108,7 +108,7 @@ priv fn loop_event_data(event: std.json.Value) -> std.json.Value {
     json_field(event, "data") ?? .Null
 }
 
-priv fn drive(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn drive(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
     rt.run(options)?
 }
 
