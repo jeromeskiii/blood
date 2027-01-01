@@ -8,7 +8,8 @@ Native Blood port of the **CL4R1T4S** harness domain layer (`cl-corpus` from [cl
 - **Done:** confined `Workspace` FS seam and `cl_*` tools (`cl_vendors`, `cl_list`, `cl_show`, `cl_search`, `cl_analyze`, `cl_tool_defs_*`, `cl_compare`, `cl_similarity`, `cl_secrets`, `cl_manifest`, `cl_gate`, `cl_export`) with mini-corpus and truncation tests in `tools_tests.blood`.
 - **Done:** session JSONL (`SessionLog` create/open/append/seal), versioned `derive_messages` / `validate_replay`, crash-safe `repair_tool_pairing`, and retention/scrub with fingerprint rehash (`session_tests.blood`).
 - **Done:** tool registry (schema validation, frozen sorted definitions), builtin `fs_*` / `process_exec` / `cl_*` tools including a single `cl_tool_defs`, confined glob/edit/grep, local process allowlist, and permission policy (`registry_tests.blood`).
-- **Next:** LLM seam, turn loop/runtime, and CLI (`run`, `replay`, `validate`, `scrub`).
+- **Done:** LLM seam — typed errors and classification, jittered retry, JSONL fixture load/replay/record, scripted mock adapter, and OpenAI/Anthropic adapters over injected HTTP replies (`llm_tests.blood`). Live TLS is not wired in this slice.
+- **Next:** turn loop/runtime, and CLI (`run`, `replay`, `validate`, `scrub`).
 
 ## Commands
 

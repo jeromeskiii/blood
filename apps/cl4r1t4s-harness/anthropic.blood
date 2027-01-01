@@ -1,0 +1,686 @@
+namespace clh
+
+pub struct AnthropicLlm {
+    pub base_url: str
+    pub api_key: str
+    pub model: str
+    pub http: ScriptedHttp
+    pub extra_headers: Vec<HttpHeader>
+    pub max_tokens: u64 = 16384
+    pub api_version: str = "2026-10-21"
+}
+
+pub struct AnthropicPrompt {
+    pub system: str
+    pub messages: std.json.Value
+}
+
+pub fn AnthropicLlm.new(api_key: str, model: str, move http: ScriptedHttp) -> AnthropicLlm {
+    AnthropicLlm {
+        base_url: "https://api.anthropic.com",
+        api_key: api_key.clone(),
+        model: model.clone(),
+        http,
+        extra_headers: Vec.new(),
+        max_tokens: 16384,
+        api_version: ANTHROPIC_VERSION,
+    }
+}
+
+priv fn trim_base(url: str) -> str {
+    if url.ends_with("/") && url.len() > 0 { url[0..url.len() - 1].clone() } else { url.clone() }
+}
+
+priv fn messages_url(base_url: str) -> str {
+    let root = trim_base(base_url)
+    if root.ends_with("/v1") { "${root}/messages" } else { "${root}/v1/messages" }
+}
+
+priv fn cache_control_for(kind: str, breakpoints: Vec<CacheBreakpoint>) -> Option<std.json.Value> {
+    for bp in breakpoints {
+        if bp.kind == kind {
+            let control = std.json.object()
+            control.push("type", json_str("ephemeral"))
+            if bp.ttl == "1h" || bp.ttl == "5m" { control.push("ttl", json_str(bp.ttl)) }
+            return .Some(control.finish())
+        }
+    }
+    .None
+}
+
+priv fn parse_tool_input(raw: str) -> std.json.Value {
+    if raw.is_empty() { return empty_object() }
+    let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { std.json.Bad { .. } => return empty_object() }
+    match parsed {
+        .Object { .. } => parsed,
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => empty_object(),
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn anthropic_tools(tools: Vec<LlmTool>, cache_control: Option<std.json.Value>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for tool in tools {
+        let obj = std.json.object()
+        obj.push("name", json_str(tool.name))
+        obj.push("description", json_str(tool.description))
+        obj.push("input_schema", tool.parameters)
+        items.push(obj.finish())
+    }
+    if cache_control is .Some(control) {
+        if items.len() > 0 {
+            let last = items[items.len() - 1]
+            let rebuilt = std.json.object()
+            match last {
+                .Object { keys, values } => {
+                    let n = std.num.min(keys.len(), values.len())
+                    for i in 0..n { rebuilt.push(keys.get(i), values.get(i).clone()) }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+            }
+            rebuilt.push("cache_control", control)
+            items[items.len() - 1] = rebuilt.finish()
+        }
+    }
+    json_list(items)
+}
+
+priv fn assistant_content(message: Message) -> std.json.Value {
+    if message.provider_content is .Some(blocks) {
+        match blocks {
+            .List { items } => {
+                if items.len() > 0 { return blocks.clone() }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+        }
+    }
+    let out: Vec<std.json.Value> = Vec.new()
+    if !message.content.is_empty() {
+        let text = std.json.object()
+        text.push("type", json_str("text"))
+        text.push("text", json_str(message.content))
+        out.push(text.finish())
+    }
+    if message.tool_calls is .Some(calls) {
+        for call in calls {
+            let tool = std.json.object()
+            tool.push("type", json_str("tool_use"))
+            tool.push("id", json_str(call.id))
+            tool.push("name", json_str(call.name))
+            tool.push("input", parse_tool_input(call.args_raw))
+            out.push(tool.finish())
+        }
+    }
+    if out.len() == 0 {
+        let text = std.json.object()
+        text.push("type", json_str("text"))
+        text.push("text", json_str(""))
+        out.push(text.finish())
+    }
+    json_list(out)
+}
+
+priv fn push_user_blocks(mut messages: Vec<std.json.Value>, blocks: Vec<std.json.Value>) {
+    if messages.len() > 0 {
+        let last = messages[messages.len() - 1]
+        if (json_field_str(last, "role") ?? "") == "user" {
+            if json_field(last, "content") is .Some(content) {
+                match content {
+                    .List { items } => {
+                        let merged: Vec<std.json.Value> = Vec.new()
+                        for i in 0..items.len() { merged.push(items.get(i).clone()) }
+                        for block in blocks { merged.push(block.clone()) }
+                        let rebuilt = std.json.object()
+                        rebuilt.push("role", json_str("user"))
+                        rebuilt.push("content", json_list(merged))
+                        messages[messages.len() - 1] = rebuilt.finish()
+                        return
+                    },
+                    .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+                }
+            }
+        }
+    }
+    let user = std.json.object()
+    user.push("role", json_str("user"))
+    user.push("content", json_list(blocks))
+    messages.push(user.finish())
+}
+
+/// Convert harness messages into Anthropic `system` text plus content-block messages.
+pub fn to_anthropic_messages(messages: Vec<Message>) -> AnthropicPrompt {
+    let system = ""
+    let out: Vec<std.json.Value> = Vec.new()
+    for msg in messages {
+        if msg.role == "system" {
+            if system.is_empty() { system = msg.content.clone() } else { system.push("\n"); system.push(msg.content) }
+            continue
+        }
+        if msg.role == "tool" {
+            let block = std.json.object()
+            block.push("type", json_str("tool_result"))
+            block.push("tool_use_id", json_opt_str(msg.tool_call_id))
+            block.push("content", json_str(msg.content))
+            let is_error = if msg.is_error is .Some(flag) { flag } else { false }
+            block.push("is_error", json_bool(is_error))
+            let blocks: Vec<std.json.Value> = Vec.new()
+            blocks.push(block.finish())
+            push_user_blocks(mut out, blocks)
+            continue
+        }
+        if msg.role == "assistant" {
+            let assistant = std.json.object()
+            assistant.push("role", json_str("assistant"))
+            assistant.push("content", assistant_content(msg))
+            out.push(assistant.finish())
+            continue
+        }
+        let text = std.json.object()
+        text.push("type", json_str("text"))
+        text.push("text", json_str(msg.content))
+        let blocks: Vec<std.json.Value> = Vec.new()
+        blocks.push(text.finish())
+        push_user_blocks(mut out, blocks)
+    }
+    AnthropicPrompt { system, messages: json_list(out) }
+}
+
+priv fn anthropic_headers(llm: AnthropicLlm) -> Vec<HttpHeader> {
+    let headers: Vec<HttpHeader> = Vec.new()
+    headers.push(header("content-type", "application/json"))
+    headers.push(header("x-api-key", llm.api_key))
+    headers.push(header("anthropic-version", llm.api_version))
+    for extra in llm.extra_headers { headers.push(header(extra.name, extra.value)) }
+    headers
+}
+
+priv fn anthropic_body(llm: AnthropicLlm, request: LlmRequest, stream: bool) -> std.json.Value {
+    let converted = to_anthropic_messages(request.messages)
+    let system_cache = cache_control_for("system", request.cache_breakpoints)
+    let tools_cache = cache_control_for("tools", request.cache_breakpoints)
+    let body = std.json.object()
+    body.push("model", json_str(request.model ?? llm.model))
+    body.push("max_tokens", json_u64(request.max_tokens ?? llm.max_tokens))
+    body.push("messages", converted.messages)
+    body.push("stream", json_bool(stream))
+    if !converted.system.is_empty() {
+        if system_cache is .Some(control) {
+            let block = std.json.object()
+            block.push("type", json_str("text"))
+            block.push("text", json_str(converted.system))
+            block.push("cache_control", control)
+            let blocks: Vec<std.json.Value> = Vec.new()
+            blocks.push(block.finish())
+            body.push("system", json_list(blocks))
+        } else {
+            body.push("system", json_str(converted.system))
+        }
+    }
+    if request.tools.len() > 0 { body.push("tools", anthropic_tools(request.tools, tools_cache)) }
+    body.finish()
+}
+
+priv fn anthropic_map_status(status: u64, body: str) -> LlmError {
+    let parsed = try std.json.decode<std.json.Value>(body)
+    let err_type = if parsed is .Ok(json) {
+        let error = json_field(json, "error") ?? .Null
+        json_field_str(error, "type") ?? ""
+    } else {
+        ""
+    }
+    if status == 401 || status == 403 || err_type == "authentication_error" || err_type == "permission_error" {
+        return llm_status(LLM_AUTH, "auth failed (${status}): ${clip_llm_text(body, 200)}", status)
+    }
+    if status == 429 || err_type == "rate_limit_error" {
+        return llm_status(LLM_RATE_LIMIT, "rate limited (429)", status)
+    }
+    if status == 529 || status >= 500 || err_type == "overloaded_error" || err_type == "api_error" {
+        return llm_status(LLM_SERVER, "server error (${status})", status)
+    }
+    let needles: Vec<str> = Vec.new()
+    needles.push("prompt is too long")
+    needles.push("context window")
+    needles.push("too many tokens")
+    needles.push("context_length")
+    if text_has_any(body, needles) {
+        return llm_status(LLM_CONTEXT_OVERFLOW, "context overflow (${status})", status)
+    }
+    llm_status(LLM_INVALID_REQUEST, "request failed (${status}): ${clip_llm_text(body, 200)}", status)
+}
+
+priv fn anthropic_map_stream_error(error: std.json.Value) -> LlmError {
+    let typ = json_field_str(error, "type") ?? ""
+    let message = json_field_str(error, "message") ?? "stream error"
+    if typ == "authentication_error" || typ == "permission_error" { return llm_error(LLM_AUTH, message) }
+    if typ == "rate_limit_error" { return llm_error(LLM_RATE_LIMIT, message) }
+    if typ == "overloaded_error" || typ == "api_error" { return llm_error(LLM_SERVER, message) }
+    let needles: Vec<str> = Vec.new()
+    needles.push("prompt is too long")
+    needles.push("context window")
+    needles.push("too many tokens")
+    if text_has_any(message, needles) { return llm_error(LLM_CONTEXT_OVERFLOW, message) }
+    llm_error(LLM_INVALID_REQUEST, message)
+}
+
+priv struct UsageState {
+    raw: std.json.Value
+    usage: LlmUsage
+}
+
+priv fn merge_usage_raw(previous: Option<UsageState>, usage: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    if previous is .Some(state) {
+        match state.raw {
+            .Object { keys, values } => {
+                let n = std.num.min(keys.len(), values.len())
+                for i in 0..n { obj.push(keys.get(i), values.get(i).clone()) }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+        }
+    }
+    match usage {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n { obj.push(keys.get(i), values.get(i).clone()) }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    obj.finish()
+}
+
+priv fn normalize_usage(usage: std.json.Value, previous: Option<UsageState>) -> UsageState {
+    let src = merge_usage_raw(previous, usage)
+    let cache_read = json_field_u64(src, "cache_read_input_tokens") ?? 0
+    let cache_write = json_field_u64(src, "cache_creation_input_tokens") ?? 0
+    let uncached = json_field_u64(src, "input_tokens") ?? 0
+    let output = if json_field_u64(src, "output_tokens") is .Some(n) {
+        n
+    } else if previous is .Some(state) {
+        state.usage.output_tokens
+    } else {
+        0
+    }
+    UsageState {
+        raw: src,
+        usage: LlmUsage {
+            input_tokens: uncached + cache_read + cache_write,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+        },
+    }
+}
+
+priv fn map_finish_reason(reason: Option<str>) -> str {
+    let got = reason ?? return "stop"
+    if got == "tool_use" { return "tool_calls" }
+    if got == "max_tokens" { return "length" }
+    if got == "end_turn" || got == "stop_sequence" { return "stop" }
+    got.clone()
+}
+
+priv fn public_block(block: std.json.Value) -> Option<std.json.Value> {
+    let typ = json_field_str(block, "type") ?? return .None
+    if typ == "text" {
+        let obj = std.json.object()
+        obj.push("type", json_str("text"))
+        obj.push("text", json_str(json_field_str(block, "text") ?? ""))
+        return .Some(obj.finish())
+    }
+    if typ == "thinking" {
+        let obj = std.json.object()
+        obj.push("type", json_str("thinking"))
+        obj.push("thinking", json_str(json_field_str(block, "thinking") ?? ""))
+        if json_field_str(block, "signature") is .Some(sig) {
+            if !sig.is_empty() { obj.push("signature", json_str(sig)) }
+        }
+        return .Some(obj.finish())
+    }
+    if typ == "redacted_thinking" {
+        let obj = std.json.object()
+        obj.push("type", json_str("redacted_thinking"))
+        obj.push("data", json_str(json_field_str(block, "data") ?? ""))
+        return .Some(obj.finish())
+    }
+    if typ == "tool_use" {
+        let obj = std.json.object()
+        obj.push("type", json_str("tool_use"))
+        obj.push("id", json_str(json_field_str(block, "id") ?? ""))
+        obj.push("name", json_str(json_field_str(block, "name") ?? ""))
+        let input = if json_field(block, "input") is .Some(given) {
+            match given {
+                .Object { .. } => given,
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => parse_tool_input(json_field_str(block, "_json") ?? ""),
+            }
+        } else {
+            parse_tool_input(json_field_str(block, "_json") ?? "")
+        }
+        obj.push("input", input)
+        return .Some(obj.finish())
+    }
+    .Some(block.clone())
+}
+
+priv struct SseEvent {
+    event: str
+    data: str
+}
+
+priv fn parse_sse_body(body: str) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = Vec.new()
+    let event_name = "message"
+    let data_lines: Vec<str> = Vec.new()
+    for raw in body.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.is_empty() {
+            if data_lines.len() > 0 {
+                out.push(SseEvent { event: event_name.clone(), data: std.text.join(data_lines, "\n") })
+                data_lines.clear()
+            }
+            event_name = "message"
+            continue
+        }
+        if line.starts_with(":") { continue }
+        if line.starts_with("event:") {
+            event_name = line[6..line.len()].trim()
+        } else if line.starts_with("data:") {
+            let rest = line[5..line.len()]
+            let trimmed = if rest.starts_with(" ") { rest[1..rest.len()].clone() } else { rest.clone() }
+            data_lines.push(trimmed)
+        }
+    }
+    if data_lines.len() > 0 {
+        out.push(SseEvent { event: event_name.clone(), data: std.text.join(data_lines, "\n") })
+    }
+    out
+}
+
+priv fn set_block(mut blocks: Vec<std.json.Value>, index: u64, move block: std.json.Value) {
+    loop (i: u64 = blocks.len()) {
+        if i > index { break }
+        blocks.push(empty_object())
+        continue(i + 1)
+    }
+    blocks[index] = block
+}
+
+priv fn block_at(blocks: Vec<std.json.Value>, index: u64) -> std.json.Value {
+    if index < blocks.len() { blocks[index].clone() } else { empty_object() }
+}
+
+priv fn object_set_str(block: std.json.Value, key: str, value: str) -> std.json.Value {
+    let obj = std.json.object()
+    match block {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) != key { obj.push(keys.get(i), values.get(i).clone()) }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    obj.push(key, json_str(value))
+    obj.finish()
+}
+
+priv fn object_set_json(block: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    match block {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) != key { obj.push(keys.get(i), values.get(i).clone()) }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    obj.push(key, value)
+    obj.finish()
+}
+
+priv fn object_set_u64(block: std.json.Value, key: str, value: u64) -> std.json.Value {
+    object_set_json(block, key, json_u64(value))
+}
+
+priv fn parse_anthropic_sse(body: str) -> LlmOutcome {
+    let events: Vec<LlmEvent> = Vec.new()
+    let blocks: Vec<std.json.Value> = Vec.new()
+    let tool_index_by_block = Map.new<u64, u64>()
+    let next_tool_index: u64 = 0
+    let usage_state: Option<UsageState> = .None
+    let finish_reason: Option<str> = .None
+    let saw_stop = false
+    for sse in parse_sse_body(body) {
+        if sse.data.is_empty() || sse.data == "[DONE]" { continue }
+        let json = try { std.json.decode<std.json.Value>(sse.data)? } catch { std.json.Bad { .. } => continue }
+        let typ = json_field_str(json, "type") ?? sse.event.clone()
+        if typ == "ping" { continue }
+        if typ == "error" {
+            let error = json_field(json, "error") ?? json.clone()
+            return LlmOutcome { events, error: .Some(anthropic_map_stream_error(error)) }
+        }
+        if typ == "message_start" {
+            if json_field(json, "message") is .Some(message) {
+                if json_field(message, "usage") is .Some(usage) {
+                    usage_state = .Some(normalize_usage(usage, usage_state))
+                }
+            }
+        }
+        if typ == "content_block_start" {
+            let index = json_field_u64(json, "index") ?? blocks.len()
+            let started = if json_field(json, "content_block") is .Some(block) {
+                block
+            } else {
+                let fallback = std.json.object()
+                fallback.push("type", json_str("text"))
+                fallback.push("text", json_str(""))
+                fallback.finish()
+            }
+            if (json_field_str(started, "type") ?? "") == "tool_use" {
+                let with_json = object_set_str(started, "_json", "")
+                let with_idx = object_set_u64(with_json, "_toolIndex", next_tool_index)
+                tool_index_by_block.insert(index, next_tool_index)
+                events.push(.ToolCallDelta {
+                    index: next_tool_index,
+                    id: json_field_str(started, "id"),
+                    name: json_field_str(started, "name"),
+                    args_raw_delta: .None,
+                    args_raw: .None,
+                })
+                if json_field(started, "input") is .Some(input) {
+                    match input {
+                        .Object { keys, .. } => {
+                            if keys.len() > 0 {
+                                let encoded = std.json.encode(input)
+                                let updated = object_set_str(with_idx, "_json", encoded)
+                                events.push(.ToolCallDelta {
+                                    index: next_tool_index,
+                                    id: .None,
+                                    name: .None,
+                                    args_raw_delta: .Some(encoded),
+                                    args_raw: .None,
+                                })
+                                set_block(mut blocks, index, move updated)
+                                next_tool_index += 1
+                                continue
+                            }
+                        },
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+                    }
+                }
+                set_block(mut blocks, index, move with_idx)
+                next_tool_index += 1
+            } else {
+                set_block(mut blocks, index, move started)
+            }
+        }
+        if typ == "content_block_delta" {
+            let index = json_field_u64(json, "index") ?? 0
+            let block = block_at(blocks, index)
+            let delta = json_field(json, "delta") ?? .Null
+            let delta_type = json_field_str(delta, "type") ?? ""
+            if delta_type == "text_delta" {
+                if json_field_str(delta, "text") is .Some(text) {
+                    if !text.is_empty() {
+                        let prev = json_field_str(block, "text") ?? ""
+                        set_block(mut blocks, index, move object_set_str(block, "text", "${prev}${text}"))
+                        events.push(.TextDelta { text })
+                    }
+                }
+            } else if delta_type == "input_json_delta" {
+                let partial = json_field_str(delta, "partial_json") ?? ""
+                let prev = json_field_str(block, "_json") ?? ""
+                set_block(mut blocks, index, move object_set_str(block, "_json", "${prev}${partial}"))
+                let tool_index = json_field_u64(block, "_toolIndex") ?? tool_index_by_block.lookup(index) ?? 0
+                events.push(.ToolCallDelta {
+                    index: tool_index,
+                    id: .None,
+                    name: .None,
+                    args_raw_delta: .Some(partial),
+                    args_raw: .None,
+                })
+            } else if delta_type == "thinking_delta" {
+                let piece = json_field_str(delta, "thinking") ?? ""
+                let prev = json_field_str(block, "thinking") ?? ""
+                set_block(mut blocks, index, move object_set_str(block, "thinking", "${prev}${piece}"))
+            } else if delta_type == "signature_delta" {
+                let piece = json_field_str(delta, "signature") ?? ""
+                let prev = json_field_str(block, "signature") ?? ""
+                set_block(mut blocks, index, move object_set_str(block, "signature", "${prev}${piece}"))
+            } else {
+                set_block(mut blocks, index, move block)
+            }
+        }
+        if typ == "content_block_stop" {
+            let index = json_field_u64(json, "index") ?? 0
+            let block = block_at(blocks, index)
+            if (json_field_str(block, "type") ?? "") == "tool_use" {
+                let raw = json_field_str(block, "_json") ?? ""
+                if !raw.is_empty() {
+                    set_block(mut blocks, index, move object_set_json(block, "input", parse_tool_input(raw)))
+                } else {
+                    let input = json_field(block, "input") ?? empty_object()
+                    let empty = match input {
+                        .Object { keys, .. } => keys.len() == 0,
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => true,
+                    }
+                    if empty {
+                        let tool_index = json_field_u64(block, "_toolIndex") ?? 0
+                        events.push(.ToolCallDelta {
+                            index: tool_index,
+                            id: .None,
+                            name: .None,
+                            args_raw_delta: .Some("{}"),
+                            args_raw: .None,
+                        })
+                        set_block(mut blocks, index, move object_set_json(block, "input", empty_object()))
+                    }
+                }
+            }
+        }
+        if typ == "message_delta" {
+            if json_field(json, "delta") is .Some(delta) {
+                if json_field_str(delta, "stop_reason") is .Some(reason) { finish_reason = .Some(reason) }
+            }
+            if json_field(json, "usage") is .Some(usage) {
+                usage_state = .Some(normalize_usage(usage, usage_state))
+            }
+        }
+        if typ == "message_stop" { saw_stop = true }
+    }
+    if !saw_stop && finish_reason is .None {
+        return LlmOutcome { events, error: .Some(llm_error(LLM_STREAM_DROP, "stream ended before finish")) }
+    }
+    let provider: Vec<std.json.Value> = Vec.new()
+    for block in blocks {
+        if public_block(block) is .Some(pub_block) { provider.push(pub_block) }
+    }
+    if provider.len() > 0 { events.push(.AssistantBlocks { blocks: provider }) }
+    if usage_state is .Some(state) { events.push(.Usage { usage: state.usage }) }
+    events.push(.Finish { reason: map_finish_reason(finish_reason), error: .None })
+    LlmOutcome { events, error: .None }
+}
+
+pub fn AnthropicLlm.stream(mut llm: AnthropicLlm, request: LlmRequest) -> LlmOutcome {
+    if request.aborted {
+        return LlmOutcome { events: Vec.new(), error: .Some(llm_error(LLM_ABORTED, "request aborted")) }
+    }
+    let reply = try { llm.http.post(messages_url(llm.base_url), move anthropic_headers(llm), std.json.encode(anthropic_body(llm, request, true)))? } catch {
+        LlmError { code, message, status, retry_after_ms } => {
+            return LlmOutcome { events: Vec.new(), error: .Some(LlmError { code, message, status, retry_after_ms }) }
+        },
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        return LlmOutcome { events: Vec.new(), error: .Some(anthropic_map_status(reply.status, reply.body)) }
+    }
+    parse_anthropic_sse(reply.body)
+}
+
+priv fn text_from_content(content: std.json.Value) -> str {
+    match content {
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out = ""
+            for i in 0..items.len() {
+                let block = items.get(i)
+                if (json_field_str(block, "type") ?? "") == "text" {
+                    out.push(json_field_str(block, "text") ?? "")
+                }
+            }
+            out
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => "",
+    }
+}
+
+priv fn anthropic_complete(mut llm: AnthropicLlm, move messages: Vec<Message>) -> str fails { LlmError } {
+    let request = LlmRequest {
+        messages,
+        tools: Vec.new(),
+        cache_breakpoints: Vec.new(),
+        request_hash: .None,
+        payload_hash: .None,
+        model: .Some(llm.model.clone()),
+        max_tokens: .None,
+        aborted: false,
+    }
+    let reply = llm.http.post(messages_url(llm.base_url), move anthropic_headers(llm), std.json.encode(anthropic_body(llm, request, false)))?
+    if reply.status < 200 || reply.status >= 300 { fail anthropic_map_status(reply.status, reply.body) }
+    let json = try { std.json.decode<std.json.Value>(reply.body)? } catch { std.json.Bad { .. } => fail llm_error(LLM_INVALID_REQUEST, "anthropic completion is not JSON") }
+    text_from_content(json_field(json, "content") ?? .Null)
+}
+
+pub fn AnthropicLlm.summarize(mut llm: AnthropicLlm, request: LlmRequest) -> str fails { LlmError } {
+    let prompt = "Summarize the following conversation for a coding agent. Keep concrete file paths, decisions, tool outcomes and unresolved tasks. Be concise.\n\n${std.json.encode(messages_json(request.messages))}"
+    let messages: Vec<Message> = Vec.new()
+    messages.push(plain_message("system", "You summarize agent session histories into a compact running summary."))
+    messages.push(plain_message("user", prompt))
+    anthropic_complete(mut llm, move messages)?
+}
+
+pub fn AnthropicLlm.repair_tool_args(mut llm: AnthropicLlm, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str fails { LlmError } {
+    let prompt = "Repair the JSON arguments for tool \"${tool_name}\". Schema: ${std.json.encode(schema)}.\nInvalid arguments: ${raw_args}\nValidation errors: ${std.json.encode(errors)}\nReturn only valid JSON."
+    let messages: Vec<Message> = Vec.new()
+    messages.push(plain_message("system", "You fix tool call arguments. Output only JSON, no prose."))
+    messages.push(plain_message("user", prompt))
+    let text = anthropic_complete(mut llm, move messages)?
+    extract_json_object(text)
+}
+
+priv fn plain_message(role: str, content: str) -> Message {
+    Message {
+        role: role.clone(),
+        content: content.clone(),
+        tool_calls: .None,
+        provider_content: .None,
+        tool_call_id: .None,
+        name: .None,
+        is_error: .None,
+        aborted: .None,
+        content_sha256: .None,
+        content_scrubbed: .None,
+    }
+}

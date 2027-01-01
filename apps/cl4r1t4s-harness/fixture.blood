@@ -1,0 +1,231 @@
+namespace clh
+
+pub struct LlmFixture {
+    pub header: std.json.Value
+    pub exchanges: Vec<std.json.Value>
+}
+
+pub struct ReplayLlm {
+    pub fixture: LlmFixture
+    pub cursor: u64
+    pub assert_exhausted: bool
+}
+
+pub struct RecordingLlm {
+    pub inner: LlmInner
+    pub header: std.json.Value
+    pub exchanges: Vec<std.json.Value>
+}
+
+priv fn fixture_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in text.split("\n") {
+        if line.trim().len() > 0 { out.push(line.clone()) }
+    }
+    out
+}
+
+priv fn decode_json_line(line: str) -> std.json.Value fails { LlmError } {
+    try { std.json.decode<std.json.Value>(line)? } catch { std.json.Bad { .. } => fail llm_error(LLM_INVALID_REQUEST, "fixture line is not JSON") }
+}
+
+/// Load a version-1 JSONL fixture from text, or from a path when the argument is not JSONL.
+pub fn load_fixture(path_or_text: str) -> LlmFixture needs { std.sys.Fs } fails { LlmError } {
+    let text = if path_or_text.contains("\n") || path_or_text.starts_with("{") {
+        path_or_text.clone()
+    } else {
+        try { std.sys.Fs.read_text(path_or_text)? } catch {
+            std.sys.IoError { .. } => fail llm_error(LLM_INVALID_REQUEST, "cannot read fixture ${path_or_text}"),
+            std.Malformed { .. } => fail llm_error(LLM_INVALID_REQUEST, "fixture ${path_or_text} is not UTF-8"),
+        }
+    }
+    let lines = fixture_lines(text)
+    if lines.len() == 0 { fail llm_error(LLM_INVALID_REQUEST, "fixture missing fixture_header") }
+    let header = decode_json_line(lines[0])?
+    if (json_field_str(header, "type") ?? "") != "fixture_header" {
+        fail llm_error(LLM_INVALID_REQUEST, "fixture missing fixture_header")
+    }
+    let version = json_field_u64(header, "fixtureVersion") ?? 0
+    if version != FIXTURE_VERSION {
+        fail llm_error(LLM_INVALID_REQUEST, "unsupported fixture version ${version}")
+    }
+    let exchanges: Vec<std.json.Value> = Vec.new()
+    for i in 1..lines.len() {
+        exchanges.push(decode_json_line(lines[i])?)
+    }
+    LlmFixture { header, exchanges }
+}
+
+pub fn serialize_fixture(fixture: LlmFixture) -> str {
+    let header_obj = std.json.object()
+    header_obj.push("type", json_str("fixture_header"))
+    match fixture.header {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                let key = keys.get(i)
+                if key != "type" { header_obj.push(key, values.get(i).clone()) }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    let out = std.json.encode(header_obj.finish())
+    for ex in fixture.exchanges {
+        out.push("\n")
+        out.push(std.json.encode(ex))
+    }
+    out.push("\n")
+    out
+}
+
+pub fn ReplayLlm.open(move fixture: LlmFixture, prompt_template_version: Option<str>, tools_hash: Option<str>, assert_exhausted: bool) -> ReplayLlm fails { LlmError } {
+    if prompt_template_version is .Some(wanted) {
+        let got = json_field_str(fixture.header, "promptTemplateVersion") ?? ""
+        if got != wanted {
+            fail llm_error(
+                FIXTURE_TEMPLATE_MISMATCH,
+                "fixture promptTemplateVersion=${got} does not match current ${wanted}; regenerate or archive fixtures on template change (K3)",
+            )
+        }
+    }
+    if tools_hash is .Some(wanted) {
+        if json_field_str(fixture.header, "toolsHash") is .Some(got) {
+            if got != wanted {
+                fail llm_error(
+                    FIXTURE_DERIVATION_MISMATCH,
+                    "fixture toolsHash=${got} does not match current tool schemas ${wanted}",
+                )
+            }
+        }
+    }
+    ReplayLlm { fixture, cursor: 0, assert_exhausted }
+}
+
+priv fn replay_next(mut replay: ReplayLlm, kind: str) -> std.json.Value fails { LlmError } {
+    if replay.cursor >= replay.fixture.exchanges.len() {
+        fail llm_error(FIXTURE_EXHAUSTED, "fixture exhausted at exchange ${replay.cursor} (wanted ${kind})")
+    }
+    let ex = replay.fixture.exchanges[replay.cursor]
+    let got = json_field_str(ex, "kind") ?? "stream"
+    if got != kind {
+        fail llm_error(FIXTURE_EXHAUSTED, "fixture exchange ${replay.cursor} is ${got}, wanted ${kind}")
+    }
+    replay.cursor += 1
+    ex.clone()
+}
+
+priv fn replay_verify(replay: ReplayLlm, ex: std.json.Value, request: LlmRequest) -> () fails { LlmError } {
+    if json_field_str(ex, "requestHash") is .Some(fixture_hash) {
+        if request.request_hash is .Some(current) {
+            if fixture_hash != current {
+                let at = if replay.cursor == 0 { 0 } else { replay.cursor - 1 }
+                fail llm_error(
+                    FIXTURE_DERIVATION_MISMATCH,
+                    "replay derivation mismatch at exchange ${at}: fixture=${fixture_hash} current=${current} (messages/prompt/tools changed)",
+                )
+            }
+        }
+    }
+    if json_field_str(ex, "payloadHash") is .Some(fixture_hash) {
+        if request.payload_hash is .Some(current) {
+            if fixture_hash != current {
+                let at = if replay.cursor == 0 { 0 } else { replay.cursor - 1 }
+                fail llm_error(
+                    FIXTURE_DERIVATION_MISMATCH,
+                    "replay payload mismatch at exchange ${at}: fixture=${fixture_hash} current=${current}",
+                )
+            }
+        }
+    }
+}
+
+pub fn ReplayLlm.stream(mut replay: ReplayLlm, request: LlmRequest) -> LlmOutcome {
+    let ex = try { replay_next(mut replay, "stream")? } catch {
+        LlmError { code, message, status, retry_after_ms } => {
+            return LlmOutcome { events: Vec.new(), error: .Some(LlmError { code, message, status, retry_after_ms }) }
+        },
+    }
+    try { replay_verify(replay, ex, request)? } catch {
+        LlmError { code, message, status, retry_after_ms } => {
+            return LlmOutcome { events: Vec.new(), error: .Some(LlmError { code, message, status, retry_after_ms }) }
+        },
+    }
+    let events: Vec<LlmEvent> = Vec.new()
+    if json_field(ex, "events") is .Some(raw) {
+        match raw {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let ev = try { event_from_json(items.get(i))? } catch {
+                        LlmError { code, message, status, retry_after_ms } => {
+                            return LlmOutcome { events, error: .Some(LlmError { code, message, status, retry_after_ms }) }
+                        },
+                    }
+                    events.push(ev)
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+        }
+    }
+    LlmOutcome { events, error: .None }
+}
+
+pub fn ReplayLlm.summarize(mut replay: ReplayLlm, request: LlmRequest) -> str fails { LlmError } {
+    let ex = replay_next(mut replay, "summarize")?
+    replay_verify(replay, ex, request)?
+    json_field_str(ex, "summary") ?? ""
+}
+
+pub fn ReplayLlm.repair_tool_args(mut replay: ReplayLlm, request: LlmRequest) -> str fails { LlmError } {
+    let ex = replay_next(mut replay, "repair")?
+    replay_verify(replay, ex, request)?
+    json_field_str(ex, "argsRaw") ?? ""
+}
+
+pub fn ReplayLlm.assert_drained(replay: ReplayLlm) -> () fails { LlmError } {
+    if replay.assert_exhausted && replay.cursor != replay.fixture.exchanges.len() {
+        let left = replay.fixture.exchanges.len() - replay.cursor
+        fail llm_error(FIXTURE_EXHAUSTED, "fixture had ${left} unplayed exchanges")
+    }
+}
+
+pub fn RecordingLlm.wrap(move inner: LlmInner, move header: std.json.Value) -> RecordingLlm {
+    RecordingLlm { inner, header, exchanges: Vec.new() }
+}
+
+pub fn RecordingLlm.stream(mut rec: RecordingLlm, request: LlmRequest) -> LlmOutcome {
+    let outcome = rec.inner.stream(request)
+    if outcome.error is .Some(_) { return outcome }
+    let events_json: Vec<std.json.Value> = Vec.new()
+    for ev in clone_events(outcome.events) { events_json.push(event_json(ev)) }
+    let ex = std.json.object()
+    ex.push("kind", json_str("stream"))
+    ex.push("requestHash", json_opt_str(request.request_hash))
+    ex.push("payloadHash", json_opt_str(request.payload_hash))
+    ex.push("events", json_list(events_json))
+    rec.exchanges.push(ex.finish())
+    outcome
+}
+
+pub fn RecordingLlm.summarize(mut rec: RecordingLlm, request: LlmRequest) -> str fails { LlmError } {
+    let summary = rec.inner.summarize(request)?
+    let ex = std.json.object()
+    ex.push("kind", json_str("summarize"))
+    ex.push("requestHash", json_opt_str(request.request_hash))
+    ex.push("summary", json_str(summary))
+    rec.exchanges.push(ex.finish())
+    summary
+}
+
+pub fn RecordingLlm.repair_tool_args(mut rec: RecordingLlm, request: LlmRequest, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str fails { LlmError } {
+    let args_raw = rec.inner.repair_tool_args(request, tool_name, schema, raw_args, errors)?
+    let ex = std.json.object()
+    ex.push("kind", json_str("repair"))
+    ex.push("requestHash", json_opt_str(request.request_hash))
+    ex.push("argsRaw", json_str(args_raw))
+    rec.exchanges.push(ex.finish())
+    args_raw
+}
+
+pub fn RecordingLlm.to_fixture(rec: RecordingLlm) -> LlmFixture {
+    LlmFixture { header: rec.header.clone(), exchanges: rec.exchanges.clone() }
+}

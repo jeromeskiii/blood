@@ -1,0 +1,209 @@
+namespace clh
+
+pub struct RetryNote {
+    pub attempt: u64
+    pub max_attempts: u64
+    pub code: str
+    pub category: str
+    pub reason: str
+    pub delay_ms: u64
+    pub message: str
+    pub will_retry: bool
+    pub repair: bool
+    pub exhausted: bool
+}
+
+pub struct RetryLlm {
+    pub inner: LlmInner
+    pub max_attempts: u64 = 3
+    pub base_delay_ms: u64 = 200
+    pub max_delay_ms: u64 = 2000
+    pub random_unit: Option<f64> = .None
+    pub sleep_live: bool = false
+    pub delays: Vec<u64>
+    pub notes: Vec<RetryNote>
+}
+
+pub fn RetryLlm.wrap(move inner: LlmInner) -> RetryLlm {
+    RetryLlm {
+        inner,
+        max_attempts: 3,
+        base_delay_ms: 200,
+        max_delay_ms: 2000,
+        random_unit: .None,
+        sleep_live: false,
+        delays: Vec.new(),
+        notes: Vec.new(),
+    }
+}
+
+/// Jittered backoff: 50%..100% of `min(max, base * 2^(attempt-1))`.
+pub fn compute_backoff(attempt: u64, base_delay_ms: u64, max_delay_ms: u64, random: f64) -> u64 {
+    let exp = if attempt == 0 { 0 } else { attempt - 1 }
+    let factor: u64 = 1
+    loop (i: u64 = 0) {
+        if i >= exp { break }
+        factor *= 2
+        continue(i + 1)
+    }
+    let raw = std.num.min(max_delay_ms, base_delay_ms * factor)
+    let scaled = raw.to_f64() * (0.5 + random * 0.5)
+    let rounded = scaled.round()
+    if rounded <= 0.0 { 0 } else { rounded.to_u64() }
+}
+
+priv fn retry_random(retry: RetryLlm) -> f64 needs { std.sys.Random } fails { LlmError } {
+    if retry.random_unit is .Some(unit) { return unit }
+    let bytes = try { std.sys.Random.bytes(8)? } catch { std.os.Errno { .. } => fail llm_error(LLM_SERVER, "cannot sample retry jitter") }
+    let n: u64 = 0
+    for b in bytes {
+        n = n * 256 + b.to_u64()
+    }
+    n.to_f64() / 18446744073709551616.0
+}
+
+@derive(Copy, Eq)
+priv enum RetryDisposition {
+    Retry,
+    Exhausted,
+    Repair,
+}
+
+priv fn note_retry(mut retry: RetryLlm, attempt: u64, err: LlmError, info: LlmClass, delay_ms: u64, disposition: RetryDisposition) {
+    let repair = disposition is .Repair
+    retry.notes.push(RetryNote {
+        attempt,
+        max_attempts: retry.max_attempts,
+        code: err.code.clone(),
+        category: if repair { "repair" } else { category_name(info.category) },
+        reason: if repair { "stream_drop_after_tool_use" } else { info.reason.clone() },
+        delay_ms,
+        message: err.message.clone(),
+        will_retry: disposition is .Retry,
+        repair,
+        exhausted: disposition is .Exhausted,
+    })
+}
+
+priv fn category_name(category: LlmCategory) -> str {
+    match category {
+        .Retryable => "retryable",
+        .Repair => "repair",
+        .Fatal => "fatal",
+    }
+}
+
+priv fn saw_tool_use(events: Vec<LlmEvent>) -> bool {
+    for ev in events {
+        if ev is .ToolCallDelta { .. } { return true }
+    }
+    false
+}
+
+priv fn sleep_retry(mut retry: RetryLlm, delay_ms: u64) needs { std.sys.Clock } {
+    retry.delays.push(delay_ms)
+    if retry.sleep_live && delay_ms > 0 {
+        std.time.sleep(std.time.millis(delay_ms.to_i64()))
+    }
+}
+
+priv fn repair_finish(err: LlmError) -> LlmEvent {
+    .Finish {
+        reason: "error",
+        error: .Some(LlmFinishError {
+            code: LLM_STREAM_DROP_AFTER_TOOL_USE,
+            message: err.message.clone(),
+            category: "repair",
+            original_code: err.code.clone(),
+        }),
+    }
+}
+
+/// Retry retryable failures before tool use; convert a drop after tool use into a repair finish.
+pub fn RetryLlm.stream(mut retry: RetryLlm, request: LlmRequest) -> LlmOutcome needs { std.sys.Clock, std.sys.Random } {
+    let attempt: u64 = 0
+    loop {
+        attempt += 1
+        if request.aborted {
+            return LlmOutcome { events: Vec.new(), error: .Some(llm_error(LLM_ABORTED, "request aborted")) }
+        }
+        let outcome = retry.inner.stream(request)
+        if outcome.error is .None {
+            return outcome
+        }
+        let err = outcome.error ?? llm_error(LLM_SERVER, "stream failed")
+        let info = classify_llm_error(err)
+        if request.aborted || info.code == LLM_ABORTED {
+            return LlmOutcome { events: outcome.events, error: .Some(err) }
+        }
+        let tool_started = saw_tool_use(clone_events(outcome.events))
+        if info.category is .Retryable && !tool_started {
+            if attempt < retry.max_attempts {
+                let random = try { retry_random(retry)? } catch {
+                    LlmError { .. } => 1.0,
+                }
+                let delay_ms = compute_backoff(attempt, retry.base_delay_ms, retry.max_delay_ms, random)
+                note_retry(mut retry, attempt, err, info, delay_ms, .Retry)
+                sleep_retry(mut retry, delay_ms)
+                continue
+            }
+            note_retry(mut retry, attempt, err, info, 0, .Exhausted)
+            return LlmOutcome { events: Vec.new(), error: .Some(err) }
+        }
+        if tool_started {
+            let events = clone_events(outcome.events)
+            note_retry(mut retry, attempt, err, info, 0, .Repair)
+            events.push(repair_finish(err))
+            return LlmOutcome { events, error: .None }
+        }
+        return LlmOutcome { events: outcome.events, error: .Some(err) }
+    }
+}
+
+priv fn retry_call_summarize(mut retry: RetryLlm, request: LlmRequest) -> str needs { std.sys.Clock, std.sys.Random } fails { LlmError } {
+    let attempt: u64 = 0
+    loop {
+        attempt += 1
+        let result = try { retry.inner.summarize(request)? } catch {
+            LlmError { code, message, status, retry_after_ms } => {
+                let err = LlmError { code: code.clone(), message: message.clone(), status, retry_after_ms }
+                let info = classify_llm_error(err)
+                if info.category is .Retryable && !request.aborted && attempt < retry.max_attempts {
+                    let random = retry_random(retry)?
+                    let delay_ms = compute_backoff(attempt, retry.base_delay_ms, retry.max_delay_ms, random)
+                    note_retry(mut retry, attempt, err, info, delay_ms, .Retry)
+                    sleep_retry(mut retry, delay_ms)
+                    continue
+                }
+                fail err
+            },
+        }
+        return result
+    }
+}
+
+pub fn RetryLlm.summarize(mut retry: RetryLlm, request: LlmRequest) -> str needs { std.sys.Clock, std.sys.Random } fails { LlmError } {
+    retry_call_summarize(mut retry, request)?
+}
+
+pub fn RetryLlm.repair_tool_args(mut retry: RetryLlm, request: LlmRequest, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str needs { std.sys.Clock, std.sys.Random } fails { LlmError } {
+    let attempt: u64 = 0
+    loop {
+        attempt += 1
+        let result = try { retry.inner.repair_tool_args(request, tool_name, schema, raw_args, errors)? } catch {
+            LlmError { code, message, status, retry_after_ms } => {
+                let err = LlmError { code: code.clone(), message: message.clone(), status, retry_after_ms }
+                let info = classify_llm_error(err)
+                if info.category is .Retryable && !request.aborted && attempt < retry.max_attempts {
+                    let random = retry_random(retry)?
+                    let delay_ms = compute_backoff(attempt, retry.base_delay_ms, retry.max_delay_ms, random)
+                    note_retry(mut retry, attempt, err, info, delay_ms, .Retry)
+                    sleep_retry(mut retry, delay_ms)
+                    continue
+                }
+                fail err
+            },
+        }
+        return result
+    }
+}

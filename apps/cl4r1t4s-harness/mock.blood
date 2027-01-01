@@ -1,0 +1,202 @@
+namespace clh
+
+pub struct MockFail {
+    pub code: str
+    pub status: Option<u64> = .None
+    pub message: Option<str> = .None
+    pub after_text: bool = false
+    pub after_tool_use: bool = false
+    pub after_index: Option<u64> = .None
+}
+
+pub struct MockCall {
+    pub id: Option<str> = .None
+    pub name: str
+    pub args_raw: str = "{}"
+    pub split: bool = true
+}
+
+pub struct MockItem {
+    pub kind: str = "stream"
+    pub text: Option<str> = .None
+    pub tool_calls: Vec<MockCall>
+    pub usage: Option<LlmUsage> = .None
+    pub finish_reason: Option<str> = .None
+    pub fail: Option<MockFail> = .None
+    pub summary: Option<str> = .None
+    pub args_raw: Option<str> = .None
+    pub cache_read_tokens: u64 = 0
+    pub cache_write_tokens: u64 = 0
+}
+
+pub struct MockLlm {
+    pub script: Vec<MockItem>
+    pub requests: u64
+}
+
+pub fn MockLlm.new(move script: Vec<MockItem>) -> MockLlm {
+    MockLlm { script, requests: 0 }
+}
+
+priv fn clone_opt_text_mock(value: Option<str>) -> Option<str> {
+    if value is .Some(text) { .Some(text.clone()) } else { .None }
+}
+
+priv fn fail_error(item_fail: MockFail, fallback: str, fallback_message: str) -> LlmError {
+    let code = if item_fail.code.is_empty() { fallback.clone() } else { item_fail.code.clone() }
+    let message = item_fail.message ?? fallback_message.clone()
+    if item_fail.status is .Some(status) { llm_status(code, message, status) } else { llm_error(code, message) }
+}
+
+priv fn take_script(mut llm: MockLlm, kind: str) -> MockItem fails { LlmError } {
+    let found: Option<u64> = .None
+    for i in 0..llm.script.len() {
+        let item_kind = if llm.script[i].kind.is_empty() { "stream" } else { llm.script[i].kind.clone() }
+        if item_kind == kind {
+            found = .Some(i)
+            break
+        }
+    }
+    let idx = found ?? fail llm_error(FIXTURE_EXHAUSTED, "mock script has no ${kind} entry left")
+    try { llm.script.remove(idx)? } catch { NotFound { .. } => fail llm_error(FIXTURE_EXHAUSTED, "mock script has no ${kind} entry left") }
+}
+
+priv fn outcome_error(move events: Vec<LlmEvent>, move err: LlmError) -> LlmOutcome {
+    LlmOutcome { events, error: .Some(err) }
+}
+
+priv fn outcome_ok(move events: Vec<LlmEvent>) -> LlmOutcome {
+    LlmOutcome { events, error: .None }
+}
+
+priv fn push_tool_deltas(mut events: Vec<LlmEvent>, index: u64, call: MockCall) {
+    let id = if call.id is .Some(given) { given.clone() } else { "call_${index}" }
+    events.push(.ToolCallDelta {
+        index,
+        id: .Some(id),
+        name: .Some(call.name.clone()),
+        args_raw_delta: .None,
+        args_raw: .None,
+    })
+    let raw = call.args_raw.clone()
+    if !call.split {
+        events.push(.ToolCallDelta { index, id: .None, name: .None, args_raw_delta: .Some(raw), args_raw: .None })
+        return
+    }
+    let mid = if raw.len() == 0 { 0 } else { std.num.max(1u64, raw.len() / 2) }
+    let cut = if mid > raw.len() { raw.len() } else { mid }
+    let left = raw[0..cut].clone()
+    let right = raw[cut..raw.len()].clone()
+    events.push(.ToolCallDelta { index, id: .None, name: .None, args_raw_delta: .Some(left), args_raw: .None })
+    events.push(.ToolCallDelta { index, id: .None, name: .None, args_raw_delta: .Some(right), args_raw: .None })
+}
+
+/// Scripted stream: fail before text, after text, or after tool use.
+pub fn MockLlm.stream(mut llm: MockLlm, _request: LlmRequest) -> LlmOutcome {
+    llm.requests += 1
+    let item = try { take_script(mut llm, "stream")? } catch {
+        LlmError { .. } => return outcome_error(Vec.new(), llm_error(FIXTURE_EXHAUSTED, "mock script has no stream entry left")),
+    }
+    if item.fail is .Some(scripted) {
+        if !scripted.after_tool_use {
+            return outcome_error(Vec.new(), fail_error(scripted, LLM_SERVER, "scripted failure"))
+        }
+    }
+    let events: Vec<LlmEvent> = Vec.new()
+    if item.text is .Some(text) {
+        events.push(.TextDelta { text: text.clone() })
+    }
+    if item.fail is .Some(scripted) {
+        if scripted.after_text {
+            return outcome_error(events, fail_error(scripted, LLM_STREAM_DROP, "stream dropped after text"))
+        }
+    }
+    for i in 0..item.tool_calls.len() {
+        let call = item.tool_calls[i]
+        push_tool_deltas(mut events, i, MockCall {
+            id: clone_opt_text_mock(call.id),
+            name: call.name.clone(),
+            args_raw: call.args_raw.clone(),
+            split: call.split,
+        })
+        if item.fail is .Some(scripted) {
+            if scripted.after_tool_use && scripted.after_index is .Some(at) && at == i {
+                return outcome_error(events, fail_error(scripted, LLM_STREAM_DROP, "stream dropped after tool_use"))
+            }
+        }
+    }
+    if item.fail is .Some(scripted) {
+        if scripted.after_tool_use {
+            return outcome_error(events, fail_error(scripted, LLM_STREAM_DROP, "stream dropped after tool_use"))
+        }
+    }
+    let usage = if item.usage is .Some(given) {
+        clone_usage_mock(given)
+    } else {
+        LlmUsage {
+            input_tokens: 100 + llm.requests * 10,
+            output_tokens: 20,
+            cache_read_tokens: item.cache_read_tokens,
+            cache_write_tokens: item.cache_write_tokens,
+        }
+    }
+    events.push(.Usage { usage })
+    let reason = if item.finish_reason is .Some(given) {
+        given.clone()
+    } else if item.tool_calls.len() > 0 {
+        "tool_calls"
+    } else {
+        "stop"
+    }
+    events.push(.Finish { reason, error: .None })
+    outcome_ok(events)
+}
+
+priv fn clone_usage_mock(usage: LlmUsage) -> LlmUsage {
+    LlmUsage {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+    }
+}
+
+pub fn MockLlm.summarize(mut llm: MockLlm) -> str fails { LlmError } {
+    let item = take_script(mut llm, "summarize")?
+    item.summary ?? ""
+}
+
+pub fn MockLlm.repair_tool_args(mut llm: MockLlm) -> str fails { LlmError } {
+    let item = take_script(mut llm, "repair")?
+    item.args_raw ?? "{}"
+}
+
+pub fn mock_stream(text: str) -> MockItem {
+    MockItem {
+        kind: "stream",
+        text: .Some(text.clone()),
+        tool_calls: Vec.new(),
+        usage: .None,
+        finish_reason: .None,
+        fail: .None,
+        summary: .None,
+        args_raw: .None,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    }
+}
+
+pub fn mock_fail(code: str, status: Option<u64>) -> MockItem {
+    MockItem {
+        kind: "stream",
+        text: .None,
+        tool_calls: Vec.new(),
+        usage: .None,
+        finish_reason: .None,
+        fail: .Some(MockFail { code: code.clone(), status, message: .None, after_text: false, after_tool_use: false, after_index: .None }),
+        summary: .None,
+        args_raw: .None,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    }
+}
