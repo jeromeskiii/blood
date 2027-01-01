@@ -1,0 +1,10 @@
+namespace clh
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out(
+            "clh 0.0.1 (Blood): corpus library; run blood test apps/cl4r1t4s-harness/corpus_tests.blood\n",
+        )?
+    }
+    0u8
+}

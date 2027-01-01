@@ -1,0 +1,388 @@
+namespace clh
+
+priv fn analysis_keywords() -> Vec<str> {
+    [
+        "must",
+        "must not",
+        "never",
+        "refuse",
+        "do not",
+        "don't",
+        "json",
+        "markdown",
+        "cite",
+        "citation",
+        "safety",
+        "copyright",
+        "emoji",
+        "tool",
+        "function",
+        "system prompt",
+        "jailbreak",
+        "hallucinat",
+    ]
+}
+
+priv fn policy_line(line: str) -> bool {
+    let lower = std.text.ascii_lower_str(line)
+    lower.contains("refuse")
+        || lower.contains("do not")
+        || lower.contains("don't")
+        || lower.contains("never")
+        || lower.contains("must not")
+        || lower.contains("mustn't")
+        || lower.contains("cannot")
+        || lower.contains("can't")
+        || lower.contains("avoid")
+        || lower.contains("decline")
+        || lower.contains("forbidden")
+        || lower.contains("prohibited")
+        || lower.contains("not allowed")
+        || lower.contains("should not")
+        || lower.contains("shouldn't")
+}
+
+pub struct Heading {
+    pub level: u64
+    pub text: str
+    pub line: u64
+}
+
+pub fn extract_headings(text: str) -> Vec<Heading> {
+    let lines = split_lines(text)
+    let out: Vec<Heading> = Vec.new()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("#") {
+            let level = heading_level(line)
+            if level > 0 {
+                let title = heading_title(line, level)
+                out.push(Heading { level, text: clamp_heading(title), line: i + 1 })
+            }
+        }
+    }
+    out
+}
+
+priv fn heading_level(line: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == 35u8 { n += 1 } else { break }
+    }
+    if n == 0 || n > 6 { return 0 }
+    n
+}
+
+priv fn trim_trailing_hashes(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() || !t.ends_with("#") { return t }
+    trim_trailing_hashes(t[0..t.len() - 1])
+}
+
+priv fn heading_title(line: str, level: u64) -> str {
+    trim_trailing_hashes(line[level..])
+}
+
+priv fn clamp_heading(text: str) -> str {
+    clamp_line(text.replace("#", "").trim(), 120u64)
+}
+
+pub struct XmlTagCount {
+    pub name: str
+    pub count: u64
+}
+
+pub fn extract_xml_tags(text: str) -> Vec<XmlTagCount> {
+    let counts: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != 60u8 {
+            i += 1
+            continue
+        }
+        let close = text.find_from(">", i + 1) ?? text.len()
+        if close >= text.len() { break }
+        let tag = text[i + 1..close]
+        let name = xml_tag_name(tag)
+        if !name.is_empty() {
+            counts.insert(name.clone(), (counts.lookup(name) ?? 0u64) + 1)
+        }
+        i = close + 1
+    }
+    let out: Vec<XmlTagCount> = Vec.new()
+    for k in counts.keys_view() {
+        out.push(XmlTagCount { name: k.clone(), count: counts.lookup(k) ?? 0u64 })
+    }
+    out.sort_by(|a: XmlTagCount, b: XmlTagCount| -> Ordering {
+        if a.count > b.count { Ordering.Less }
+        else if a.count < b.count { Ordering.Greater }
+        else if a.name < b.name { Ordering.Less }
+        else if a.name > b.name { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    out
+}
+
+priv fn xml_tag_name(tag: str) -> str {
+    let t = tag.trim()
+    if t.is_empty() { return "" }
+    let start = if t.starts_with("/") { 1u64 } else { 0u64 }
+    if start >= t.len() { return "" }
+    let end = start
+    while end < t.len() {
+        let b = t.byte(end)
+        if (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 58u8 || b == 46u8 || b == 45u8 || (end > start && b == 95u8) {
+            end += 1
+        } else {
+            break
+        }
+    }
+    if end <= start { return "" }
+    t[start..end].clone()
+}
+
+pub struct ToolDefInfo {
+    pub name: str
+    pub description_chars: u64
+    pub has_parameters: bool
+}
+
+pub struct ToolDefScan {
+    pub tools: Vec<ToolDefInfo>
+    pub names: Vec<str>
+    pub invoke_refs: u64
+}
+
+pub fn extract_tool_defs(text: str) -> ToolDefScan fails { std.json.Bad } {
+    let out: Map<str, ToolDefInfo> = Map.new()
+    let stack: Vec<u64> = Vec.new()
+    let in_str = false
+    let esc = false
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if ch == 92u8 {
+                esc = true
+            } else if ch == 34u8 {
+                in_str = false
+            }
+            continue
+        }
+        if ch == 34u8 {
+            in_str = true
+            continue
+        }
+        if ch == 123u8 {
+            stack.push(i)
+        } else if ch == 125u8 && stack.len() > 0 {
+            let start = stack.pop() catch { NotFound { .. } => continue }
+            let seg = text[start..i + 1]
+            let head_end = std.num.min(seg.len(), 600u64)
+            if seg.len() > 200000 || !seg[0..head_end].contains("\"name\"") { continue }
+            let _ok = try { ingest_tool_json(seg, mut out)? } catch { std.json.Bad { .. } => false }
+        }
+    }
+    let tools: Vec<ToolDefInfo> = Vec.new()
+    for k in out.keys_view() {
+        if out.lookup(k) is .Some(t) { tools.push(t) }
+    }
+    tools.sort_by(|a: ToolDefInfo, b: ToolDefInfo| -> Ordering {
+        if a.name < b.name { Ordering.Less } else if a.name > b.name { Ordering.Greater } else { Ordering.Equal }
+    })
+    let names: Vec<str> = Vec.new()
+    for t in tools { names.push(t.name.clone()) }
+    let invoke_refs = count_substr(text, "{antml:invoke name=\"")
+    ToolDefScan { tools, names, invoke_refs }
+}
+
+priv fn ingest_tool_json(seg: str, mut out: Map<str, ToolDefInfo>) -> bool fails { std.json.Bad } {
+    let v = std.json.decode<std.json.Value>(seg)?
+    if v is .Object { .. } {
+    } else {
+        return false
+    }
+    let name_v = std.json.Value.get_view(v, "name") ?? return false
+    let name = match name_v {
+        .Str { value } => value.clone(),
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => return false,
+    }
+    if name.is_empty() || name.len() > 160 { return false }
+    let desc_len = if std.json.Value.get_view(v, "description") is .Some(dv) {
+        if dv is .Str { value: ds } { ds.len() } else { 0u64 }
+    } else {
+        0u64
+    }
+    let has_params = std.json.Value.get_view(v, "parameters") is .Some(_)
+        || std.json.Value.get_view(v, "input_schema") is .Some(_)
+        || std.json.Value.get_view(v, "inputSchema") is .Some(_)
+        || (std.json.Value.get_view(v, "type") is .Some(tv) && tv is .Str { value: ty } && ty == "function")
+    let info = ToolDefInfo { name: name.clone(), description_chars: desc_len, has_parameters: has_params }
+    if out.lookup(name) is .Some(old) {
+        if info.description_chars > old.description_chars { out.insert(name, info) }
+    } else {
+        out.insert(name, info)
+    }
+    true
+}
+
+priv fn count_substr(hay: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    loop (at: u64 = 0) {
+        if at >= hay.len() { break n }
+        let hit = hay.find_from(needle, at) ?? break n
+        n += 1
+        at = hit + needle.len()
+        if needle.len() == 0 { at += 1 }
+        continue(at)
+    }
+}
+
+pub struct TextAnalyze {
+    pub bytes: u64
+    pub chars: u64
+    pub lines: u64
+    pub non_empty_lines: u64
+    pub words: u64
+    pub estimated_tokens: u64
+    pub headings: HeadingSummary
+    pub xml_tags: XmlTagSummary
+    pub tool_defs: ToolDefSummary
+    pub role_declarations: Vec<RoleLine>
+    pub guardrails: GuardrailSummary
+    pub keyword_counts: Map<str, u64>
+    pub placeholders: Vec<str>
+    pub secret_findings: SecretScan
+    pub antml_blocks: u64
+    pub json_fences: u64
+}
+
+pub struct HeadingSummary { pub count: u64, pub items: Vec<Heading> }
+pub struct XmlTagSummary { pub count: u64, pub items: Vec<XmlTagCount> }
+pub struct ToolDefSummary { pub count: u64, pub names: Vec<str>, pub invoke_refs: u64 }
+pub struct RoleLine { pub line: u64, pub text: str }
+pub struct GuardrailSummary { pub line_count: u64, pub samples: Vec<RoleLine> }
+
+pub fn analyze_text(text: str) -> TextAnalyze fails { regex.Refused, std.Malformed, std.json.Bad } {
+    analyze_text_limited(text, 100u64, 5u64)?
+}
+
+pub fn analyze_text_limited(text: str, max_headings: u64, max_samples: u64) -> TextAnalyze fails { regex.Refused, std.Malformed, std.json.Bad } {
+    let lines = split_lines(text)
+    let non_empty: u64 = 0
+    for l in lines { if !l.trim().is_empty() { non_empty += 1 } }
+    let bytes = std.bytes.of_str(text).len()
+    let headings_all = extract_headings(text)
+    let xml_all = extract_xml_tags(text)
+    let tool_info = extract_tool_defs(text)?
+
+    let role_decls: Vec<RoleLine> = Vec.new()
+    let guard_samples: Vec<RoleLine> = Vec.new()
+    let guard_count: u64 = 0
+    let placeholder_samples: Vec<str> = Vec.new()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if role_decls.len() < max_samples && role_line(trimmed) {
+            role_decls.push(RoleLine { line: i + 1, text: clamp_line(trimmed, 240u64) })
+        }
+        if !trimmed.is_empty() && policy_line(trimmed) {
+            guard_count += 1
+            if guard_samples.len() < max_samples {
+                let cleaned = trimmed.replace("- ", "").replace("* ", "").trim()
+                guard_samples.push(RoleLine { line: i + 1, text: clamp_line(cleaned, 200u64) })
+            }
+        }
+        if placeholder_samples.len() < max_samples {
+            if placeholder_in_line(lines[i]) is .Some(ph) { placeholder_samples.push(clamp_line(ph, 100u64)) }
+        }
+    }
+
+    let keyword_counts = keyword_hits(text)
+    let secrets = scan_secrets(text)?
+    let heading_items: Vec<Heading> = Vec.new()
+    for h in headings_all {
+        if heading_items.len() >= max_headings { break }
+        heading_items.push(Heading { level: h.level, text: h.text.clone(), line: h.line })
+    }
+    let xml_items: Vec<XmlTagCount> = Vec.new()
+    for t in xml_all {
+        if xml_items.len() >= 30 { break }
+        xml_items.push(XmlTagCount { name: t.name.clone(), count: t.count })
+    }
+    let tool_names: Vec<str> = Vec.new()
+    for n in tool_info.names {
+        if tool_names.len() >= 100 { break }
+        tool_names.push(n.clone())
+    }
+    let placeholders = unique_strings(placeholder_samples)
+    TextAnalyze {
+        bytes,
+        chars: text.len(),
+        lines: lines.len(),
+        non_empty_lines: non_empty,
+        words: word_count(text),
+        estimated_tokens: (text.len() + 3) / 4,
+        headings: HeadingSummary { count: headings_all.len(), items: heading_items },
+        xml_tags: XmlTagSummary { count: xml_all.len(), items: xml_items },
+        tool_defs: ToolDefSummary { count: tool_info.tools.len(), names: tool_names, invoke_refs: tool_info.invoke_refs },
+        role_declarations: role_decls,
+        guardrails: GuardrailSummary { line_count: guard_count, samples: guard_samples },
+        keyword_counts,
+        placeholders,
+        secret_findings: secrets,
+        antml_blocks: count_substr(text, "{antml:"),
+        json_fences: count_substr_insensitive(text, "```json"),
+    }
+}
+
+priv fn role_line(trimmed: str) -> bool {
+    let t = std.text.ascii_lower_str(trimmed)
+    t.starts_with("you are") || t.starts_with("you're") || t.contains(" as an ") || t.contains(" as a ")
+        || t.starts_with("your name is")
+}
+
+priv fn placeholder_in_line(line: str) -> Option<str> {
+    if line.contains("{{") && line.contains("}}") {
+        let start = line.find("{{") ?? return Option.None
+        let end = line.find_from("}}", start + 2) ?? line.len()
+        if end > start + 2 && end - start < 84 { return Option.Some(line[start..end + 2].clone()) }
+    }
+    Option.None
+}
+
+priv fn keyword_hits(text: str) -> Map<str, u64> {
+    let lower = std.text.ascii_lower_str(text)
+    let out: Map<str, u64> = Map.new()
+    for kw in analysis_keywords() {
+        let idx: u64 = 0
+        let n: u64 = 0
+        loop (idx: u64 = 0) {
+            let at = lower.find_from(kw, idx) ?? break n
+            n += 1
+            idx = at + kw.len()
+            continue(idx)
+        }
+        if n > 0 { out.insert(kw.clone(), n) }
+    }
+    out
+}
+
+priv fn unique_strings(items: Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = Vec.new()
+    for s in items {
+        if !seen.contains(s) {
+            seen.insert(s.clone())
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn count_substr_insensitive(hay: str, needle: str) -> u64 {
+    let h = std.text.ascii_lower_str(hay)
+    let n = std.text.ascii_lower_str(needle)
+    count_substr(h, n)
+}

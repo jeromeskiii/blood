@@ -1,0 +1,7 @@
+namespace clh
+
+/// SHA-256 hex digest of UTF-8 `text` (matches Node `createHash('sha256').update(text)`).
+pub fn sha256_hex(text: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}

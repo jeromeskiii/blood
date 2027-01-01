@@ -1,0 +1,74 @@
+namespace clh
+
+/// Corpus path ignored as a path segment (not a vendor name).
+pub fn ignored_segment(seg: str) -> bool {
+    seg == ".git"
+        || seg == ".hg"
+        || seg == ".svn"
+        || seg == ".clh"
+        || seg == "node_modules"
+        || seg == ".DS_Store"
+        || seg == "__pycache__"
+        || seg == "target"
+        || seg == ".suit"
+}
+
+/// File extension for a corpus file name, or `(none)` when there is no dot suffix.
+pub fn ext_of(name: str) -> str {
+    let slash = try { name.rfind("/")? } catch { NotFound { .. } => name.len() }
+    let base = if slash < name.len() { name[slash + 1..] } else { name }
+    let dot = try { base.rfind(".")? } catch { NotFound { .. } => base.len() }
+    if dot == 0 || dot >= base.len() { return "(none)" }
+    let suffix = base[dot + 1..].clone()
+    std.text.ascii_lower_str(suffix)
+}
+
+/// Parsed canonical corpus path `<VENDOR>/<path...>`.
+pub struct CorpusPath {
+    pub path: str
+    pub vendor: str
+    pub name: str
+    pub ext: str
+}
+
+priv fn path_has_windows_drive(normalized: str) -> bool {
+    if normalized.len() < 3 { return false }
+    let b0 = normalized.byte(0)
+    let b1 = normalized.byte(1)
+    let b2 = normalized.byte(2)
+    (b0 >= 97u8 && b0 <= 122u8 || b0 >= 65u8 && b0 <= 90u8) && b1 == 58u8 && b2 == 47u8
+}
+
+/// Returns `.Some` when `rel` is a canonical corpus file path.
+pub fn parse_corpus_path(rel: str) -> Option<CorpusPath> {
+    let normalized = rel.replace("\\", "/")
+    if normalized.is_empty()
+        || normalized.contains("\0")
+        || normalized.starts_with("/")
+        || normalized.ends_with("/")
+        || path_has_windows_drive(normalized)
+    {
+        return Option.None
+    }
+    let parts = normalized.split("/")
+    if parts.len() < 2 { return Option.None }
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." || ignored_segment(p) { return Option.None }
+    }
+    let vendor = parts[0].clone()
+    if vendor.starts_with(".") { return Option.None }
+    let name = parts[parts.len() - 1].clone()
+    Option.Some(CorpusPath { path: std.text.join(parts, "/"), vendor, name, ext: ext_of(name) })
+}
+
+/// Filters and sorts valid corpus paths.
+pub fn split_corpus_paths(paths: Vec<str>) -> Vec<CorpusPath> {
+    let out: Vec<CorpusPath> = Vec.new()
+    for rel in paths {
+        if parse_corpus_path(rel) is .Some(p) { out.push(p) }
+    }
+    out.sort_by(|a: CorpusPath, b: CorpusPath| -> Ordering {
+        if a.path < b.path { Ordering.Less } else if a.path > b.path { Ordering.Greater } else { Ordering.Equal }
+    })
+    out
+}
