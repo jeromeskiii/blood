@@ -1,0 +1,47 @@
+namespace clh
+
+/// Tool and filesystem failure kinds for the confined corpus seam.
+@derive(Copy, Eq)
+pub enum Error.Kind {
+    InvalidArgs,
+    NotFound,
+    PathEscape,
+    Io,
+    Malformed,
+    Json,
+    Regex,
+}
+
+/// Main package error: a kind plus a short message.
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+pub fn invalid_args(message: str) -> Error {
+    Error { kind: .InvalidArgs, message: message.clone() }
+}
+
+pub fn not_found(message: str) -> Error {
+    Error { kind: .NotFound, message: message.clone() }
+}
+
+pub fn path_escape(message: str) -> Error {
+    Error { kind: .PathEscape, message: message.clone() }
+}
+
+pub fn io_error(message: str) -> Error {
+    Error { kind: .Io, message: message.clone() }
+}
+
+pub fn malformed(message: str) -> Error {
+    Error { kind: .Malformed, message: message.clone() }
+}
+
+pub fn json_error(message: str) -> Error {
+    Error { kind: .Json, message: message.clone() }
+}
+
+pub fn regex_error(message: str) -> Error {
+    Error { kind: .Regex, message: message.clone() }
+}

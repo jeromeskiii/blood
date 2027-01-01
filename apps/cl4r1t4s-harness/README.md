@@ -5,12 +5,13 @@ Native Blood port of the **CL4R1T4S** harness domain layer (`cl-corpus` from [cl
 ## Status
 
 - **Done:** pure corpus analysis (`parse_corpus_path`, `analyze_text`, `scan_secrets`, `compare_texts`, `build_manifest`, …) with Node parity tests in `corpus_tests.blood`.
-- **Next:** `cl_*` tool wrappers + FS seam, then session/LLM/loop/runtime/CLI (mirror Node `src/` layout).
+- **Done:** confined `Workspace` FS seam and `cl_*` tools (`cl_vendors`, `cl_list`, `cl_show`, `cl_search`, `cl_analyze`, `cl_tool_defs_*`, `cl_compare`, `cl_similarity`, `cl_secrets`, `cl_manifest`, `cl_gate`, `cl_export`) with mini-corpus and truncation tests in `tools_tests.blood`.
+- **Next:** session JSONL, LLM seam, turn loop/runtime, and CLI (`run`, `replay`, `validate`).
 
 ## Commands
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood test apps/cl4r1t4s-harness/corpus_tests.blood
+blood test apps/cl4r1t4s-harness/
 blood run clh.main   # stub banner until CLI lands
 ```

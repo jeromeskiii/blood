@@ -1,5 +1,7 @@
 namespace clh
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct ManifestFileEntry {
     pub path: str
     pub vendor: str
@@ -8,6 +10,8 @@ pub struct ManifestFileEntry {
     pub lines: u64
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct CorpusManifest {
     pub version: u64
     pub generator: str
