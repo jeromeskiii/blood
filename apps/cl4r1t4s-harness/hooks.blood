@@ -1,0 +1,345 @@
+namespace clh
+
+pub struct HookState {
+    pub pending_delta: Option<str>
+    pub mutated_since_verify: bool
+    pub verify_attempts: u64
+    pub last_prefix_hash: Option<str>
+    pub series_id: Option<u64>
+}
+
+pub struct PreparedStep {
+    pub messages: Vec<Message>
+    pub tools: Vec<LlmTool>
+    pub payload_hash: str
+    pub request_hash: str
+}
+
+pub struct AfterTool {
+    pub content: str
+    pub ui: std.json.Value
+    pub meta: std.json.Value
+}
+
+pub struct StopDecision {
+    pub stop: bool
+    pub reason: str
+}
+
+pub fn HookState.from_session(session: SessionLog) -> HookState {
+    let last = session.last_of_type("cache/series")
+    let prefix: Option<str> = if last is .Some(event) {
+        json_field_str(json_field(event, "data") ?? .Null, "prefixHash")
+    } else {
+        .None
+    }
+    let series: Option<u64> = if last is .Some(event) { json_field_u64(event, "seq") } else { .None }
+    HookState {
+        pending_delta: .None,
+        mutated_since_verify: false,
+        verify_attempts: 0,
+        last_prefix_hash: prefix,
+        series_id: series,
+    }
+}
+
+priv fn cache_breakpoint_json() -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for point in cache_breakpoints() {
+        let obj = std.json.object()
+        obj.push("kind", json_str(point.kind))
+        obj.push("ttl", json_str(point.ttl))
+        items.push(obj.finish())
+    }
+    json_list(items)
+}
+
+priv fn llm_tools_of(reg: ToolRegistry) -> Vec<LlmTool> {
+    let out: Vec<LlmTool> = Vec.new()
+    for tool in reg.tools {
+        out.push(LlmTool {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+        })
+    }
+    out
+}
+
+priv fn system_text_of(messages: Vec<Message>) -> str {
+    for msg in messages {
+        if msg.role == "system" { return msg.content.clone() }
+    }
+    ""
+}
+
+priv fn clip_utf8_prefix(text: str, cap: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() <= cap { return text.clone() }
+    let end = text.floor_char_boundary(cap)
+    text[0..end].clone()
+}
+
+priv fn sanitize_call_id(id: str) -> str {
+    let out = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 45
+        if ok { out.push(id[i..i + 1]) } else { out.push("_") }
+    }
+    out
+}
+
+priv fn ensure_system(mut rt: Runtime) -> () needs { std.sys.Fs } fails { Error } {
+    if rt.session.find("system").len() > 0 { return }
+    let tools_hash = tools_fingerprint(rt.tools.definitions())
+    let data = std.json.object()
+    data.push("text", json_str(system_prompt()))
+    data.push("templateVersion", json_str(PROMPT_TEMPLATE_VERSION))
+    data.push("toolsHash", json_str(tools_hash))
+    data.push("toolNames", json_strings(rt.tools.names()))
+    let _ = rt.session.append("system", data.finish(), rt.now)?
+}
+
+/// Assemble the outgoing payload: compaction, continuation delta, cache series, request log.
+pub fn before_step(mut rt: Runtime, turn: u64, step: u64, at_turn_boundary: bool, force_compaction: bool) -> PreparedStep needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    ensure_system(mut rt)?
+    if at_turn_boundary {
+        rt.hooks.mutated_since_verify = false
+        rt.hooks.verify_attempts = 0
+    }
+    let messages = try { derive_messages(rt.session.entries(), ValidateOptions {})? } catch {
+        DeriveError { message, .. } => fail Error { kind: .Derive, code: "DERIVE", message: message.clone() },
+    }
+    if at_turn_boundary || force_compaction {
+        if rt.compaction.should_compact(rt.config, copy_messages(messages), force_compaction) {
+            let trigger = if force_compaction { "context_overflow" } else { "threshold" }
+            let result = rt.compaction.compact(rt.config, mut rt.session, mut rt.llm, copy_messages(messages), trigger, turn, step, at_turn_boundary, rt.now)?
+            flush_retry_notes(mut rt)?
+            if result.compacted {
+                messages = try { derive_messages(rt.session.entries(), ValidateOptions {})? } catch {
+                    DeriveError { message, .. } => fail Error { kind: .Derive, code: "DERIVE", message: message.clone() },
+                }
+            }
+        }
+    }
+    if rt.hooks.pending_delta is .Some(delta) {
+        let data = std.json.object()
+        data.push("text", json_str(delta))
+        data.push("reason", json_str("continuation"))
+        let _ = rt.session.append("context/delta", data.finish(), rt.now)?
+        rt.hooks.pending_delta = .None
+        messages = try { derive_messages(rt.session.entries(), ValidateOptions {})? } catch {
+            DeriveError { message, .. } => fail Error { kind: .Derive, code: "DERIVE", message: message.clone() },
+        }
+    }
+    let tools_hash = tools_fingerprint(rt.tools.definitions())
+    let prefix_obj = std.json.object()
+    prefix_obj.push("system", json_str(system_text_of(copy_messages(messages))))
+    prefix_obj.push("toolsHash", json_str(tools_hash))
+    prefix_obj.push("templateVersion", json_str(PROMPT_TEMPLATE_VERSION))
+    let prefix_hash = sha256_hex(canonical_json(prefix_obj.finish()))
+    let changed = if rt.hooks.last_prefix_hash is .Some(prev) { prev != prefix_hash } else { true }
+    if changed {
+        let series = std.json.object()
+        series.push("prefixHash", json_str(prefix_hash))
+        series.push("systemPrefixHash", json_str(sha256_hex(system_text_of(copy_messages(messages)))))
+        series.push("toolsHash", json_str(tools_hash))
+        series.push("templateVersion", json_str(PROMPT_TEMPLATE_VERSION))
+        series.push("cacheBreakpoints", cache_breakpoint_json())
+        series.push("frozen", json_bool(true))
+        let event = rt.session.append("cache/series", series.finish(), rt.now)?
+        rt.hooks.last_prefix_hash = .Some(prefix_hash.clone())
+        rt.hooks.series_id = json_field_u64(event, "seq")
+    }
+    let payload_hash = payload_fingerprint(copy_messages(messages))
+    let request_hash = request_fingerprint(PROMPT_TEMPLATE_VERSION, tools_hash, payload_hash)
+    let request = std.json.object()
+    request.push("payloadHash", json_str(payload_hash))
+    request.push("requestHash", json_str(request_hash))
+    request.push("toolsHash", json_str(tools_hash))
+    request.push("templateVersion", json_str(PROMPT_TEMPLATE_VERSION))
+    request.push("seriesId", json_opt_u64(rt.hooks.series_id))
+    request.push("messageCount", json_u64(messages.len()))
+    request.push("estimatedTokens", json_u64(estimate_tokens(copy_messages(messages))))
+    request.push("cacheBreakpoints", cache_breakpoint_json())
+    let _ = rt.session.append("llm/request", request.finish(), rt.now)?
+    PreparedStep {
+        messages,
+        tools: llm_tools_of(rt.tools),
+        payload_hash,
+        request_hash,
+    }
+}
+
+/// One permission gate for every tool side effect.
+pub fn before_tool(mut rt: Runtime, tool: ToolDef, args: std.json.Value, tool_call_id: str) -> PermissionDecision needs { std.sys.Fs } {
+    rt.permissions.evaluate(mut rt.session, PermissionRequest {
+        tool: tool.name.clone(),
+        tier: tool.tier,
+        args: args.clone(),
+        tool_call_id: tool_call_id.clone(),
+    }, mut rt.prompt, rt.now)
+}
+
+priv fn command_meta(result: std.json.Value) -> Option<std.json.Value> {
+    if json_field(result, "exitCode") is .None { return .None }
+    let status = std.json.object()
+    status.push("exitCode", json_field(result, "exitCode") ?? .Null)
+    status.push("timedOut", json_bool(json_field_bool(result, "timedOut") ?? false))
+    status.push("aborted", json_bool(json_field_bool(result, "aborted") ?? false))
+    let meta = std.json.object()
+    meta.push("command", status.finish())
+    .Some(meta.finish())
+}
+
+/// Truncate, spill, redact, delimit, and record mutations.
+pub fn after_tool(mut rt: Runtime, tool_name: str, tool_call_id: str, tool: Option<ToolDef>, args: std.json.Value, result: std.json.Value, ok: bool) -> AfterTool needs { std.sys.Fs } fails { Error } {
+    let content = redact_text(canonical_json(result), rt.session.secrets)
+    let original_bytes = std.bytes.of_str(content).len()
+    let limit = rt.config.tool_result_max_bytes
+    let meta_base = command_meta(result)
+    let meta = if meta_base is .Some(value) { value } else { std.json.object().finish() }
+    if original_bytes > limit {
+        let prefix = clip_utf8_prefix(content, limit)
+        let spill_rel = ".clh/spill/${sanitize_call_id(tool_call_id)}.txt"
+        let spill = try { Option.Some(rt.fs.write(spill_rel, content)?) } catch { Error { message, .. } => {
+            let failed = std.json.object()
+            match meta {
+                .Object { keys, values } => {
+                    for i in 0..std.num.min(keys.len(), values.len()) { failed.push(keys.get(i), values.get(i)) }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+            }
+            failed.push("spillError", json_str(message))
+            meta = failed.finish()
+            .None
+        } }
+        let notice = if spill is .Some(written) {
+            let digest = sha256_hex(content)
+            let spill_event = std.json.object()
+            spill_event.push("toolCallId", json_str(tool_call_id))
+            spill_event.push("tool", json_str(tool_name))
+            spill_event.push("path", json_str(written.path))
+            spill_event.push("bytes", json_u64(written.bytes))
+            spill_event.push("sha256", json_str(digest))
+            spill_event.push("originalBytes", json_u64(original_bytes))
+            let _ = rt.session.append("tool/spill", spill_event.finish(), rt.now)?
+            "\n…[TRUNCATED: ${original_bytes} bytes total, showing first ${std.bytes.of_str(prefix).len()}; full output spilled to ${written.path} sha256=${digest}]"
+        } else {
+            "\n…[TRUNCATED: ${original_bytes} bytes total, showing first ${std.bytes.of_str(prefix).len()}]"
+        }
+        content = "${prefix}${notice}"
+        let truncated = std.json.object()
+        match meta {
+            .Object { keys, values } => {
+                for i in 0..std.num.min(keys.len(), values.len()) { truncated.push(keys.get(i), values.get(i)) }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+        }
+        truncated.push("truncated", json_bool(true))
+        truncated.push("originalBytes", json_u64(original_bytes))
+        if spill is .Some(written) {
+            truncated.push("spilledTo", json_str(written.path))
+            truncated.push("spillSha256", json_str(sha256_hex(canonical_json(result))))
+        } else {
+            truncated.push("spilledTo", .Null)
+            truncated.push("spillSha256", .Null)
+        }
+        meta = truncated.finish()
+    }
+    let escaped = content.replace("</tool_result>", "<\\/tool_result>")
+    let delimited = "<tool_result tool=\"${tool_name}\" call=\"${tool_call_id}\" ok=\"${ok}\">\n${escaped}\n</tool_result>"
+    let mutating = ok && tool is .Some(def) && (def.mutates || def.tier is .Write || def.tier is .Process)
+    if mutating {
+        rt.hooks.mutated_since_verify = true
+        let mutation = std.json.object()
+        mutation.push("toolCallId", json_str(tool_call_id))
+        mutation.push("tool", json_str(tool_name))
+        if tool is .Some(def) && (def.tier is .Write) {
+            mutation.push("path", json_opt_str(json_field_str(args, "path")))
+        } else {
+            mutation.push("path", .Null)
+        }
+        if tool is .Some(def) && def.tier is .Process {
+            mutation.push("argv", json_field(args, "argv") ?? .Null)
+        } else {
+            mutation.push("argv", .Null)
+        }
+        let _ = rt.session.append("worktree/mutation", mutation.finish(), rt.now)?
+    }
+    let ui = std.json.object()
+    ui.push("tool", json_str(tool_name))
+    ui.push("ok", json_bool(ok))
+    AfterTool { content: delimited, ui: ui.finish(), meta }
+}
+
+priv fn clip_verify(text: str) -> str {
+    if text.len() <= 1000 { return text.clone() }
+    text[0..text.floor_char_boundary(1000)].clone()
+}
+
+/// Stopping is a decision: abort, step cap, truncated output, then post-edit verify.
+pub fn before_stop(mut rt: Runtime, step: u64, finish_reason: Option<str>, aborted: bool) -> StopDecision needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if aborted { return StopDecision { stop: true, reason: "aborted" } }
+    if rt.config.max_steps > 0 && step >= rt.config.max_steps {
+        return StopDecision { stop: true, reason: "max_steps" }
+    }
+    if finish_reason is .Some(reason) && reason == "length" {
+        return StopDecision { stop: true, reason: "length" }
+    }
+    if rt.config.verify_argv is .Some(argv) && rt.hooks.mutated_since_verify {
+        if rt.hooks.verify_attempts >= rt.config.max_continuations {
+            return StopDecision { stop: true, reason: "verify_failed_budget" }
+        }
+        rt.hooks.verify_attempts += 1
+        let ran = try {
+            Option.Some(rt.process.exec(ProcessRequest { argv: copy_argv_hook(argv), cwd: ".", timeout_ms: .Some(30000) })?)
+        } catch {
+            Error { code, message, .. } => {
+                let data = std.json.object()
+                data.push("argv", json_strings(argv))
+                data.push("attempt", json_u64(rt.hooks.verify_attempts))
+                data.push("ok", json_bool(false))
+                data.push("exitCode", .Null)
+                data.push("timedOut", json_bool(false))
+                data.push("stdout", json_str(""))
+                data.push("stderr", json_str(""))
+                let err = std.json.object()
+                err.push("code", json_str(code))
+                err.push("message", json_str(message))
+                data.push("error", err.finish())
+                let _ = rt.session.append("verify/result", data.finish(), rt.now)?
+                rt.hooks.pending_delta = .Some("Post-edit verification failed (${code}). Fix the issue, then finish.")
+                return StopDecision { stop: false, reason: "verify_failed" }
+            },
+        }
+        let out = ran ?? return StopDecision { stop: true, reason: "completed" }
+        let ok = out.exit_code is .Some(code) && code == 0 && !out.timed_out && !out.aborted
+        let data = std.json.object()
+        data.push("argv", json_strings(argv))
+        data.push("attempt", json_u64(rt.hooks.verify_attempts))
+        data.push("ok", json_bool(ok))
+        data.push("exitCode", json_opt_u64(out.exit_code))
+        data.push("timedOut", json_bool(out.timed_out))
+        data.push("stdout", json_str(clip_verify(out.stdout)))
+        data.push("stderr", json_str(clip_verify(out.stderr)))
+        data.push("error", .Null)
+        let _ = rt.session.append("verify/result", data.finish(), rt.now)?
+        if ok {
+            rt.hooks.mutated_since_verify = false
+            return StopDecision { stop: true, reason: "verified" }
+        }
+        let why = if out.exit_code is .Some(code) { "exit ${code}" } else { "exit unknown" }
+        rt.hooks.pending_delta = .Some("Post-edit verification failed (${why}). Fix the issue, then finish.")
+        StopDecision { stop: false, reason: "verify_failed" }
+    } else {
+        StopDecision { stop: true, reason: "completed" }
+    }
+}
+
+priv fn copy_argv_hook(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in items { out.push(item.clone()) }
+    out
+}

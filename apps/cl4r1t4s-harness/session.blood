@@ -15,6 +15,8 @@ pub struct SessionLog {
     pub header: std.json.Value
     pub events: Vec<std.json.Value>
     pub sealed: bool
+    pub redact: bool
+    pub secrets: Vec<str>
 }
 
 priv fn hex_bytes(bytes: Vec<u8>) -> str {
@@ -83,7 +85,7 @@ pub fn SessionLog.create(options: SessionCreate) -> SessionLog needs { std.sys.F
         ensure_parent(path)?
         try { std.sys.write_text(path, "${std.json.encode(header)}\n")? } catch { std.sys.IoError { .. } => fail io_error("cannot write ${path}") }
     }
-    SessionLog { path: options.path.clone(), header, events: Vec.new(), sealed: false }
+    SessionLog { path: options.path.clone(), header, events: Vec.new(), sealed: false, redact: false, secrets: Vec.new() }
 }
 
 pub fn SessionLog.open(path: str) -> SessionLog needs { std.sys.Fs } fails { Error } {
@@ -108,7 +110,7 @@ pub fn SessionLog.open(path: str) -> SessionLog needs { std.sys.Fs } fails { Err
     } else {
         false
     }
-    SessionLog { path: .Some(path.clone()), header, events, sealed }
+    SessionLog { path: .Some(path.clone()), header, events, sealed, redact: false, secrets: Vec.new() }
 }
 
 pub fn SessionLog.entries(log: SessionLog) -> Vec<std.json.Value> {
@@ -126,11 +128,12 @@ pub fn SessionLog.last_seq(log: SessionLog) -> u64 {
 pub fn SessionLog.append(mut log: SessionLog, event_type: str, data: std.json.Value, now: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
     if log.sealed { fail sealed_error("session log is sealed") }
     let seq = log.last_seq() + 1
+    let stored = if log.redact { redact_json(data, log.secrets) } else { data }
     let event = std.json.object()
     event.push("seq", json_u64(seq))
     event.push("ts", json_str(now))
     event.push("type", json_str(event_type))
-    event.push("data", data)
+    event.push("data", stored)
     let value = event.finish()
     let line = std.json.encode(value)
     log.events.push(value.clone())

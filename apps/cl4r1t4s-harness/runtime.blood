@@ -1,0 +1,331 @@
+namespace clh
+
+pub struct RecordingSink {
+    pub header: std.json.Value
+    pub exchanges: Vec<std.json.Value>
+}
+
+pub struct Runtime {
+    pub config: Config
+    pub session: SessionLog
+    pub llm: RetryLlm
+    pub recorder: Option<RecordingSink>
+    pub tools: ToolRegistry
+    pub fs: Workspace
+    pub process: LocalProcess
+    pub permissions: PermissionPolicy
+    pub prompt: PromptScript
+    pub compaction: Compaction
+    pub hooks: HookState
+    pub now: str
+    pub retry_flushed: u64
+    pub record_path: Option<str>
+    pub assert_exhausted: bool
+}
+
+priv fn clock_now() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn copy_mock_script(script: Vec<MockItem>) -> Vec<MockItem> {
+    let out: Vec<MockItem> = Vec.new()
+    for item in script {
+        let calls: Vec<MockCall> = Vec.new()
+        for call in item.tool_calls {
+            calls.push(MockCall {
+                id: if call.id is .Some(id) { .Some(id.clone()) } else { .None },
+                name: call.name.clone(),
+                args_raw: call.args_raw.clone(),
+                split: call.split,
+            })
+        }
+        out.push(MockItem {
+            kind: item.kind.clone(),
+            text: if item.text is .Some(text) { .Some(text.clone()) } else { .None },
+            tool_calls: calls,
+            usage: if item.usage is .Some(usage) { .Some(usage) } else { .None },
+            finish_reason: if item.finish_reason is .Some(reason) { .Some(reason.clone()) } else { .None },
+            fail: if item.fail is .Some(fail) {
+                .Some(MockFail {
+                    code: fail.code.clone(),
+                    status: fail.status,
+                    message: if fail.message is .Some(message) { .Some(message.clone()) } else { .None },
+                    after_text: fail.after_text,
+                    after_tool_use: fail.after_tool_use,
+                    after_index: fail.after_index,
+                })
+            } else {
+                .None
+            },
+            summary: if item.summary is .Some(summary) { .Some(summary.clone()) } else { .None },
+            args_raw: if item.args_raw is .Some(raw) { .Some(raw.clone()) } else { .None },
+            cache_read_tokens: item.cache_read_tokens,
+            cache_write_tokens: item.cache_write_tokens,
+        })
+    }
+    out
+}
+
+priv fn copy_replies(replies: Vec<HttpReply>) -> Vec<HttpReply> {
+    let out: Vec<HttpReply> = Vec.new()
+    for reply in replies { out.push(HttpReply { status: reply.status, body: reply.body.clone() }) }
+    out
+}
+
+priv fn llm_fail(err: LlmError) -> Error {
+    Error { kind: .Io, code: err.code.clone(), message: err.message.clone() }
+}
+
+/// Append retry notes that the LLM seam recorded since the last flush.
+pub fn flush_retry_notes(mut rt: Runtime) -> () needs { std.sys.Fs } fails { Error } {
+    loop {
+        if rt.retry_flushed >= rt.llm.notes.len() { break }
+        let note = rt.llm.notes[rt.retry_flushed]
+        let data = std.json.object()
+        data.push("attempt", json_u64(note.attempt))
+        data.push("maxAttempts", json_u64(note.max_attempts))
+        data.push("code", json_str(note.code))
+        data.push("category", json_str(note.category))
+        data.push("reason", json_str(note.reason))
+        data.push("delayMs", json_u64(note.delay_ms))
+        data.push("message", json_str(note.message))
+        data.push("willRetry", json_bool(note.will_retry))
+        data.push("repair", json_bool(note.repair))
+        data.push("exhausted", json_bool(note.exhausted))
+        let _ = rt.session.append("llm/retry", data.finish(), rt.now)?
+        rt.retry_flushed += 1
+    }
+}
+
+priv fn record_exchange(mut rt: Runtime, exchange: std.json.Value) {
+    if rt.recorder is .Some(sink) {
+        let exchanges: Vec<std.json.Value> = Vec.new()
+        for item in sink.exchanges { exchanges.push(item.clone()) }
+        exchanges.push(redact_json(exchange, rt.session.secrets))
+        rt.recorder = Option.Some(RecordingSink { header: sink.header.clone(), exchanges })
+    }
+}
+
+/// Stream through retry, then record the redacted exchange when capturing a fixture.
+pub fn stream_recorded(mut rt: Runtime, request: LlmRequest) -> LlmOutcome needs { std.sys.Clock, std.sys.Random } {
+    let outcome = rt.llm.stream(request)
+    if outcome.error is .None {
+        let events_json: Vec<std.json.Value> = Vec.new()
+        for ev in clone_events(outcome.events) { events_json.push(event_json(ev)) }
+        let ex = std.json.object()
+        ex.push("kind", json_str("stream"))
+        ex.push("requestHash", json_opt_str(request.request_hash))
+        ex.push("payloadHash", json_opt_str(request.payload_hash))
+        ex.push("events", json_list(events_json))
+        record_exchange(mut rt, ex.finish())
+    }
+    outcome
+}
+
+priv fn record_header(config: Config, tools_hash: str, prompt: Option<str>, recorded_at: str) -> std.json.Value {
+    let header = std.json.object()
+    header.push("promptTemplateVersion", json_str(PROMPT_TEMPLATE_VERSION))
+    header.push("model", json_str(config.model))
+    header.push("toolsHash", json_str(tools_hash))
+    header.push("prompt", json_opt_str(prompt))
+    header.push("goal", json_opt_str(config.goal))
+    header.push("recordedAt", json_str(recorded_at))
+    header.finish()
+}
+
+priv fn open_inner(options: RuntimeOptions, config: Config, tools_hash: str) -> LlmInner needs { std.sys.Fs } fails { Error } {
+    if config.provider == "replay" {
+        let path = options.fixture_path ?? fail Error { kind: .InvalidArgs, code: "FIXTURE", message: "replay needs a fixture path" }
+        let fixture = try { load_fixture(path)? } catch { LlmError { code, message, .. } => fail llm_fail(LlmError { code: code.clone(), message: message.clone(), status: .None, retry_after_ms: .None }) }
+        let replay = try {
+            ReplayLlm.open(fixture, .Some(PROMPT_TEMPLATE_VERSION), .Some(tools_hash.clone()), options.assert_fixture_exhausted)?
+        } catch {
+            LlmError { code, message, .. } => fail llm_fail(LlmError { code: code.clone(), message: message.clone(), status: .None, retry_after_ms: .None }),
+        }
+        return .Replay(replay)
+    }
+    if config.provider == "openai" {
+        let key = config.api_key ?? ""
+        let llm = OpenAiLlm.new(key, config.model, ScriptedHttp.new(copy_replies(options.http_replies)))
+        llm.base_url = config.base_url.clone()
+        return .OpenAi(llm)
+    }
+    if config.provider == "anthropic" {
+        let key = config.api_key ?? ""
+        let llm = AnthropicLlm.new(key, config.model, ScriptedHttp.new(copy_replies(options.http_replies)))
+        llm.base_url = config.base_url.clone()
+        return .Anthropic(llm)
+    }
+    if config.provider == "mock" {
+        let script = if options.script.len() == 0 {
+            let fallback: Vec<MockItem> = Vec.new()
+            fallback.push(mock_stream("ok"))
+            fallback
+        } else {
+            copy_mock_script(options.script)
+        }
+        return .Mock(MockLlm.new(script))
+    }
+    fail Error { kind: .InvalidArgs, code: "PROVIDER", message: "unknown provider: ${config.provider}" }
+}
+
+/// Wire config, session, LLM seam, tools, permissions, compaction, and the turn loop.
+pub fn create_runtime(move options: RuntimeOptions) -> Runtime needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock } fails { Error } {
+    let config = load_config(options)
+    if config.sandbox != "local" {
+        fail Error { kind: .InvalidArgs, code: "SANDBOX", message: "only the local sandbox is wired in this slice" }
+    }
+    try { std.sys.Fs.make_dir_all(config.workspace_root)? } catch { std.sys.IoError { .. } => fail io_error("cannot create workspace ${config.workspace_root}") }
+    let tools = create_tool_registry()?
+    let tools_hash = tools_fingerprint(tools.definitions())
+    let now = if options.now is .Some(stamp) { stamp.clone() } else { clock_now() }
+    let session = if options.resume_path is .Some(path) {
+        SessionLog.open(path)?
+    } else {
+        let session_id = if options.session_id is .Some(id) { id.clone() } else { "" }
+        let path = if options.session_path is .Some(given) {
+            given.clone()
+        } else {
+            let id = if session_id.is_empty() { "session" } else { session_id.clone() }
+            "${config.session_dir}/${id}.jsonl"
+        }
+        SessionLog.create(SessionCreate {
+            path: .Some(path),
+            workspace_root: config.workspace_root.clone(),
+            model: config.model.clone(),
+            pinned: config.pinned,
+            tools_hash: .Some(tools_hash.clone()),
+            session_id: if session_id.is_empty() { .None } else { .Some(session_id.clone()) },
+            now: now.clone(),
+        })?
+    }
+    session.redact = true
+    session.secrets = config.secrets.clone()
+    let inner = open_inner(options, config, tools_hash.clone())?
+    let retry = RetryLlm.wrap(inner)
+    if options.max_attempts is .Some(n) { retry.max_attempts = n }
+    retry.sleep_live = false
+    if session.find("system").len() == 0 {
+        let data = std.json.object()
+        data.push("text", json_str(system_prompt()))
+        data.push("templateVersion", json_str(PROMPT_TEMPLATE_VERSION))
+        data.push("toolsHash", json_str(tools_hash))
+        data.push("toolNames", json_strings(tools.names()))
+        let _ = session.append("system", data.finish(), now)?
+    }
+    let fs = Workspace.with_read_cap(config.workspace_root, config.max_read_bytes)
+    let process = LocalProcess.new(config.workspace_root, config.allowlist)?
+    process.path_env = config.path_env.clone()
+    process.env = .Some(config.child_env.clone())
+    let permissions = PermissionPolicy { allowlist: config.allowlist.clone(), path_env: config.path_env.clone() }
+    let recorder: Option<RecordingSink> = if options.record_fixture_path is .Some(_) {
+        .Some(RecordingSink { header: record_header(config, tools_hash, options.prompt, now), exchanges: Vec.new() })
+    } else {
+        .None
+    }
+    let compaction = Compaction.from_session(session)
+    let hooks = HookState.from_session(session)
+    let existing_pins = session.find("context/pin")
+    for pin_path in config.pinned_files {
+        let already = false
+        for event in existing_pins {
+            if (json_field_str(json_field(event, "data") ?? .Null, "path") ?? "") == pin_path { already = true }
+        }
+        if already { continue }
+        let file = fs.read(pin_path)?
+        let pin = std.json.object()
+        pin.push("path", json_str(file.path))
+        pin.push("content", json_str(file.content))
+        let _ = session.append("context/pin", pin.finish(), now)?
+    }
+    if options.resume_path is .Some(_) && !options.skip_repair {
+        let _ = repair_tool_pairing(mut session, now)?
+    }
+    Runtime {
+        config,
+        session,
+        llm: retry,
+        recorder,
+        tools,
+        fs,
+        process,
+        permissions,
+        prompt: PromptScript {
+            choices: options.approval.choices,
+            fail_message: if options.approval.fail_message is .Some(message) { .Some(message.clone()) } else { .None },
+            calls: options.approval.calls,
+        },
+        compaction,
+        hooks,
+        now: now.clone(),
+        retry_flushed: 0,
+        record_path: if options.record_fixture_path is .Some(path) { .Some(path.clone()) } else { .None },
+        assert_exhausted: options.assert_fixture_exhausted,
+    }
+}
+
+priv fn fixture_text(rt: Runtime) -> Option<str> {
+    if rt.recorder is .Some(sink) {
+        return .Some(serialize_fixture(LlmFixture { header: sink.header.clone(), exchanges: sink.exchanges.clone() }))
+    }
+    .None
+}
+
+pub struct FinishedTurn {
+    pub runtime: Runtime
+    pub result: TurnResult
+}
+
+/// Run one turn, optionally write a recorded fixture, and seal unless asked not to.
+pub fn Runtime.run(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    let turned = run_turn(move rt, options.text, options.aborted)?
+    rt = turned.0
+    let result = turned.1
+    if rt.assert_exhausted {
+        match rt.llm.inner {
+            .Replay(replay) => {
+                try { replay.assert_drained()? } catch { LlmError { code, message, .. } => fail llm_fail(LlmError { code: code.clone(), message: message.clone(), status: .None, retry_after_ms: .None }) }
+            },
+            .Mock(_) | .OpenAi(_) | .Anthropic(_) => {},
+        }
+    }
+    if rt.record_path is .Some(path) {
+        let fixture_path = path.clone()
+        if fixture_text(rt) is .Some(text) {
+            try { std.sys.write_text(fixture_path, text)? } catch { std.sys.IoError { .. } => fail io_error("cannot write fixture ${fixture_path}") }
+        }
+    }
+    if options.seal && !rt.session.sealed {
+        let seal_now = rt.now.clone()
+        let _ = rt.session.seal(seal_now)?
+    }
+    FinishedTurn { runtime: rt, result }
+}
+
+pub fn Runtime.inner_kind(rt: Runtime) -> str {
+    match rt.llm.inner {
+        .Mock(_) => "mock",
+        .Replay(_) => "replay",
+        .OpenAi(_) => "openai",
+        .Anthropic(_) => "anthropic",
+    }
+}
+
+/// HTTP calls captured by a scripted OpenAI or Anthropic adapter.
+pub fn Runtime.http_calls(rt: Runtime) -> Vec<HttpCall> {
+    let out: Vec<HttpCall> = Vec.new()
+    match rt.llm.inner {
+        .OpenAi(llm) => {
+            for call in llm.http.calls {
+                out.push(HttpCall { url: call.url.clone(), method: call.method.clone(), headers: Vec.new(), body: call.body.clone() })
+            }
+        },
+        .Anthropic(llm) => {
+            for call in llm.http.calls {
+                out.push(HttpCall { url: call.url.clone(), method: call.method.clone(), headers: Vec.new(), body: call.body.clone() })
+            }
+        },
+        .Mock(_) | .Replay(_) => {},
+    }
+    out
+}

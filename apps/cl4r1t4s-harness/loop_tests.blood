@@ -1,0 +1,638 @@
+namespace clh
+
+priv const LOOP_NOW: str = "2026-12-18T00:00:00.000Z"
+
+priv fn loop_put_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, content)?
+}
+
+priv fn allow_tool() -> PromptScript {
+    let choices: Vec<PromptChoice> = Vec.new()
+    choices.push(.AllowTool)
+    choices.push(.AllowTool)
+    choices.push(.AllowTool)
+    PromptScript.new(choices)
+}
+
+priv fn mock_call(id: str, name: str, args_raw: str) -> MockCall {
+    MockCall { id: .Some(id.clone()), name: name.clone(), args_raw: args_raw.clone(), split: false }
+}
+
+priv fn stream_text(text: str) -> MockItem {
+    mock_stream(text)
+}
+
+priv fn stream_tool(id: str, name: str, args_raw: str) -> MockItem {
+    let calls: Vec<MockCall> = Vec.new()
+    calls.push(mock_call(id, name, args_raw))
+    MockItem {
+        kind: "stream",
+        text: .None,
+        tool_calls: calls,
+        usage: .None,
+        finish_reason: .None,
+        fail: .None,
+        summary: .None,
+        args_raw: .None,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    }
+}
+
+priv fn stream_usage(text: Option<str>, call: Option<MockCall>, usage: LlmUsage) -> MockItem {
+    let calls: Vec<MockCall> = Vec.new()
+    if call is .Some(one) {
+        calls.push(MockCall {
+            id: if one.id is .Some(id) { .Some(id.clone()) } else { .None },
+            name: one.name.clone(),
+            args_raw: one.args_raw.clone(),
+            split: one.split,
+        })
+    }
+    MockItem {
+        kind: "stream",
+        text: if text is .Some(piece) { .Some(piece.clone()) } else { .None },
+        tool_calls: calls,
+        usage: .Some(usage),
+        finish_reason: .None,
+        fail: .None,
+        summary: .None,
+        args_raw: .None,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    }
+}
+
+priv fn summarize_item(summary: str) -> MockItem {
+    MockItem {
+        kind: "summarize",
+        text: .None,
+        tool_calls: Vec.new(),
+        usage: .None,
+        finish_reason: .None,
+        fail: .None,
+        summary: .Some(summary.clone()),
+        args_raw: .None,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    }
+}
+
+priv fn repair_item(args_raw: str) -> MockItem {
+    MockItem {
+        kind: "repair",
+        text: .None,
+        tool_calls: Vec.new(),
+        usage: .None,
+        finish_reason: .None,
+        fail: .None,
+        summary: .None,
+        args_raw: .Some(args_raw.clone()),
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    }
+}
+
+priv fn open_mock(root: str, move script: Vec<MockItem>) -> RuntimeOptions {
+    let options = runtime_options(root)
+    options.script = script
+    options.session_path = .Some("${root}/s.jsonl")
+    options.session_id = .Some("loop")
+    options.now = .Some(LOOP_NOW)
+    options.approval = allow_tool()
+    options
+}
+
+priv fn loop_event_data(event: std.json.Value) -> std.json.Value {
+    json_field(event, "data") ?? .Null
+}
+
+priv fn drive(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    rt.run(options)?
+}
+
+priv fn derived_has(messages: Vec<Message>, needle: str) -> bool {
+    for msg in messages {
+        if msg.content.contains(needle) { return true }
+    }
+    false
+}
+
+test "loop: week 2 write then glob stays inside the workspace and validates" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-w2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("w1", "fs_write", "{\"path\":\"dir/a.txt\",\"content\":\"hello\"}"))
+        script.push(stream_tool("g1", "fs_glob", "{\"pattern\":\"**/*.txt\"}"))
+        script.push(stream_text("done"))
+        let rt = create_runtime(open_mock(root, script))?
+        let driven = drive(move rt, run_options("write then glob"))?
+        rt = driven.runtime
+        let res = driven.result
+        assert res.ok
+        assert res.text == "done"
+        assert std.sys.Fs.read_text("${root}/dir/a.txt")? == "hello"
+        let glob = rt.session.find("tool/result")
+        assert glob.len() == 2
+        assert (json_field_str(loop_event_data(glob[1]), "content") ?? "").contains("dir/a.txt")
+        assert rt.session.find("fs/write").len() == 1
+        assert rt.session.find("worktree/mutation").len() >= 1
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "E1: fatal auth failure stops the loop and records why" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script: Vec<MockItem> = Vec.new()
+        script.push(mock_fail(LLM_AUTH, .Some(401)))
+        let rt = create_runtime(open_mock(dir.path(), script))?
+        let driven = drive(move rt, run_options("hello"))?
+        rt = driven.runtime
+        let res = driven.result
+        assert !res.ok
+        assert res.stop_reason == "llm_error"
+        assert res.error_code == .Some(LLM_AUTH)
+        let errors = rt.session.find("llm/error")
+        assert errors.len() == 1
+        assert json_field_str(loop_event_data(errors[0]), "code") == .Some(LLM_AUTH)
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "E1/P2: context overflow compacts once, then a second overflow stops" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-ov")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_text("first turn answer"))
+        script.push(mock_fail(LLM_CONTEXT_OVERFLOW, .Some(400)))
+        script.push(summarize_item("model summary of turn one"))
+        script.push(stream_text("second turn answer after compaction"))
+        let options = open_mock(dir.path(), script)
+        options.context_window = .Some(100000)
+        options.compaction_margin = .Some(1000)
+        options.recent_turns = .Some(1)
+        let rt = create_runtime(options)?
+        let first_opts = run_options("turn one")
+        first_opts.seal = false
+        let first_done = drive(move rt, first_opts)?
+        rt = first_done.runtime
+        assert first_done.result.ok
+        let second_opts = run_options("turn two")
+        second_opts.seal = false
+        let second_done = drive(move rt, second_opts)?
+        rt = second_done.runtime
+        let second = second_done.result
+        assert second.ok
+        assert second.text == "second turn answer after compaction"
+        let compactions = rt.session.find("compaction")
+        assert compactions.len() == 1
+        assert json_field_str(loop_event_data(compactions[0]), "trigger") == .Some("context_overflow")
+        assert json_field_str(loop_event_data(compactions[0]), "summary") == .Some("model summary of turn one")
+        assert rt.session.find("llm/error").len() == 1
+        assert derived_has(derive_messages(rt.session.entries(), ValidateOptions {})?, "model summary of turn one")
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+
+        let dir2 = std.r#test.TempDir.with_prefix("clh-loop-ov2")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+        let script2: Vec<MockItem> = Vec.new()
+        script2.push(stream_text("first turn answer"))
+        script2.push(mock_fail(LLM_CONTEXT_OVERFLOW, .None))
+        script2.push(summarize_item("summary one"))
+        script2.push(mock_fail(LLM_CONTEXT_OVERFLOW, .None))
+        let options2 = open_mock(dir2.path(), script2)
+        options2.context_window = .Some(100000)
+        options2.compaction_margin = .Some(1000)
+        options2.recent_turns = .Some(1)
+        let rt2 = create_runtime(options2)?
+        let a = run_options("turn one")
+        a.seal = false
+        let warmed = drive(move rt2, a)?
+        rt2 = warmed.runtime
+        let b = run_options("turn two")
+        b.seal = false
+        let over_done = drive(move rt2, b)?
+        rt2 = over_done.runtime
+        let over = over_done.result
+        assert !over.ok
+        assert over.error_code == .Some(LLM_CONTEXT_OVERFLOW)
+        assert rt2.session.find("compaction").len() == 1
+        assert rt2.session.find("llm/error").len() == 2
+    }
+}
+
+test "E1: schema validation failure gets exactly one repair round-trip" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-repair")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        loop_put_file("${dir.path()}/reply.txt", "pong")?
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("c1", "fs_read", "{\"path\":"))
+        script.push(repair_item("{\"path\":\"reply.txt\"}"))
+        script.push(stream_text("repair worked"))
+        let rt = create_runtime(open_mock(dir.path(), script))?
+        let driven = drive(move rt, run_options("read it"))?
+        rt = driven.runtime
+        let res = driven.result
+        assert res.ok
+        let repairs = rt.session.find("tool/repair")
+        assert repairs.len() == 1
+        assert json_field_bool(loop_event_data(repairs[0]), "accepted") == .Some(true)
+        let result = loop_event_data(rt.session.find("tool/result")[0])
+        assert json_field_bool(result, "isError") == .Some(false)
+        assert (json_field_str(result, "content") ?? "").contains("pong")
+
+        let dir2 = std.r#test.TempDir.with_prefix("clh-loop-repair2")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+        let script2: Vec<MockItem> = Vec.new()
+        script2.push(stream_tool("c1", "fs_read", "{}"))
+        script2.push(repair_item("{\"wrong\":true}"))
+        script2.push(stream_text("gave up"))
+        let rt2 = create_runtime(open_mock(dir2.path(), script2))?
+        let repair_done = drive(move rt2, run_options("read"))?
+        rt2 = repair_done.runtime
+        assert repair_done.result.ok
+        assert rt2.session.find("tool/repair").len() == 1
+        assert json_field_bool(loop_event_data(rt2.session.find("tool/repair")[0]), "accepted") == .Some(false)
+        let failed = loop_event_data(rt2.session.find("tool/result")[0])
+        assert json_field_bool(failed, "isError") == .Some(true)
+        assert (json_field_str(failed, "content") ?? "").contains("TOOL_SCHEMA_INVALID")
+    }
+}
+
+test "K1: cache series freezes the system prefix and logs cache hit rate" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        loop_put_file("${dir.path()}/a.txt", "hello")?
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_usage(.None, .Some(mock_call("c1", "fs_read", "{\"path\":\"a.txt\"}")), LlmUsage {
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_read_tokens: 60,
+            cache_write_tokens: 20,
+        }))
+        script.push(stream_usage(.Some("done"), .None, LlmUsage {
+            input_tokens: 120,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        }))
+        let rt = create_runtime(open_mock(dir.path(), script))?
+        let cache_done = drive(move rt, run_options("read a"))?
+        rt = cache_done.runtime
+        assert cache_done.result.ok
+        let series = rt.session.find("cache/series")
+        assert series.len() == 1
+        assert json_field_bool(loop_event_data(series[0]), "frozen") == .Some(true)
+        assert rt.session.find("system").len() == 1
+        let requests = rt.session.find("llm/request")
+        assert requests.len() == 2
+        assert json_field_str(loop_event_data(requests[0]), "payloadHash") != json_field_str(loop_event_data(requests[1]), "payloadHash")
+        assert json_field_str(loop_event_data(requests[0]), "toolsHash") == json_field_str(loop_event_data(requests[1]), "toolsHash")
+        let usage = rt.session.find("cache/usage")
+        assert usage.len() == 2
+        assert json_field_u64(loop_event_data(usage[0]), "cacheReadTokens") == .Some(60)
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "K3: recording scrubs secrets at capture" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-rec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let secret = "sk-recordedsecret12345"
+        let fixture = "${dir.path()}/fixture.jsonl"
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_text("the key is ${secret} and mail a@b.com"))
+        let options = open_mock(dir.path(), script)
+        options.record_fixture_path = .Some(fixture.clone())
+        options.api_key = .Some(secret.clone())
+        options.prompt = .Some("say secret")
+        let rt = create_runtime(options)?
+        let record_done = drive(move rt, run_options("say secret"))?
+        rt = record_done.runtime
+        assert record_done.result.ok
+        let fixture_text = std.sys.Fs.read_text(fixture)?
+        assert !fixture_text.contains(secret)
+        assert !fixture_text.contains("a@b.com")
+        assert fixture_text.contains("REDACTED")
+        let log_text = std.sys.Fs.read_text("${dir.path()}/s.jsonl")?
+        assert !log_text.contains(secret)
+    }
+}
+
+test "loop: maxSteps caps a run that keeps calling tools" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-steps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        loop_put_file("${dir.path()}/a.txt", "alpha")?
+        let script: Vec<MockItem> = Vec.new()
+        for i in 1..=6 {
+            script.push(stream_tool("r${i}", "fs_read", "{\"path\":\"a.txt\"}"))
+        }
+        let options = open_mock(dir.path(), script)
+        options.max_steps = .Some(2)
+        let rt = create_runtime(options)?
+        let driven = drive(move rt, run_options("keep reading"))?
+        rt = driven.runtime
+        let res = driven.result
+        assert res.stop_reason == "max_steps"
+        assert res.steps == 2
+        assert !res.ok
+        assert rt.session.find("llm/stream").len() == 2
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "Week 3 P2: compaction keeps recent turns and pinned files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-compact")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        loop_put_file("${dir.path()}/pin.txt", "PINNED CONTENT")?
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_text("answer to turn one"))
+        script.push(summarize_item("MODEL SUMMARY: turn one was about files."))
+        script.push(stream_text("answer to turn two"))
+        let options = open_mock(dir.path(), script)
+        options.pinned_files = {
+            let pins: Vec<str> = Vec.new()
+            pins.push("pin.txt")
+            pins
+        }
+        options.context_window = .Some(20)
+        options.compaction_margin = .Some(5)
+        options.recent_turns = .Some(1)
+        let rt = create_runtime(options)?
+        let first = run_options("user one question")
+        first.seal = false
+        let first_done = drive(move rt, first)?
+        rt = first_done.runtime
+        let second = run_options("user two question")
+        second.seal = false
+        let second_done = drive(move rt, second)?
+        rt = second_done.runtime
+        assert second_done.result.ok
+        let compactions = rt.session.find("compaction")
+        assert compactions.len() == 1
+        let data = loop_event_data(compactions[0])
+        assert json_field_str(data, "trigger") == .Some("threshold")
+        assert json_field_bool(data, "atTurnBoundary") == .Some(true)
+        assert json_field_str(data, "summary") == .Some("MODEL SUMMARY: turn one was about files.")
+        assert json_field_u64(data, "pinnedRetained") == .Some(1)
+        let derived = derive_messages(rt.session.entries(), ValidateOptions {})?
+        assert derived_has(derived, "<compaction_summary>")
+        assert derived_has(derived, "pin.txt")
+        assert derived_has(derived, "user two question")
+        assert !derived_has(derived, "user one question")
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "compaction keeps a pending tool_use pair" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-pending")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = SessionLog.create(SessionCreate {
+            path: .None,
+            workspace_root: dir.path(),
+            session_id: .Some("pending"),
+            now: LOOP_NOW,
+        })?
+        let calls: Vec<ToolCall> = Vec.new()
+        calls.push(ToolCall { id: "pending-1", name: "process_exec", args_raw: "{\"argv\":[\"node\"]}" })
+        let messages: Vec<Message> = Vec.new()
+        messages.push(Message { role: "system", content: "sys" })
+        messages.push(Message { role: "user", content: "old turn" })
+        messages.push(Message { role: "assistant", content: "", tool_calls: .Some(calls) })
+        messages.push(Message { role: "assistant", content: "more old" })
+        messages.push(Message { role: "user", content: "recent turn" })
+        let config = load_config(runtime_options(dir.path()))
+        config.recent_turns = 1
+        let state = Compaction { running_summary: .None }
+        let script: Vec<MockItem> = Vec.new()
+        script.push(summarize_item("SUMMARY"))
+        let llm = RetryLlm.wrap(.Mock(MockLlm.new(script)))
+        let result = state.compact(config, mut log, mut llm, messages, "threshold", 2, 1, true, LOOP_NOW)?
+        assert result.compacted
+        assert derived_has(result.post_messages, "recent turn")
+        assert !derived_has(result.post_messages, "old turn")
+        let kept = false
+        for msg in result.post_messages {
+            if msg.tool_calls is .Some(found) {
+                for call in found {
+                    if call.id == "pending-1" { kept = true }
+                }
+            }
+        }
+        assert kept
+    }
+}
+
+test "D3 beforeStop: failed verification continues, then a pass stops" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-verify")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("w1", "fs_write", "{\"path\":\"out.txt\",\"content\":\"x\"}"))
+        script.push(stream_text("first try"))
+        script.push(stream_text("second try after verification"))
+        let options = open_mock(dir.path(), script)
+        let argv: Vec<str> = Vec.new()
+        argv.push("node")
+        argv.push("-e")
+        argv.push("const fs=require('node:fs');const p='verify-count';let n=fs.existsSync(p)?+fs.readFileSync(p,'utf8'):0;fs.writeFileSync(p,String(n+1));process.exit(n===0?1:0);")
+        options.verify_argv = .Some(argv)
+        options.max_continuations = .Some(2)
+        let rt = create_runtime(options)?
+        let driven = drive(move rt, run_options("edit and verify"))?
+        rt = driven.runtime
+        let res = driven.result
+        assert res.ok
+        assert res.text == "second try after verification"
+        let verify = rt.session.find("verify/result")
+        assert verify.len() == 2
+        assert json_field_bool(loop_event_data(verify[0]), "ok") == .Some(false)
+        assert json_field_bool(loop_event_data(verify[1]), "ok") == .Some(true)
+        assert rt.session.find("context/delta").len() == 1
+        assert json_field_str(loop_event_data(rt.session.last_of_type("turn/end") ?? .Null), "reason") == .Some("verified")
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "loop: exhausted verify budget fails the turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-budget")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("w1", "fs_write", "{\"path\":\"out.txt\",\"content\":\"x\"}"))
+        script.push(stream_text("try 1"))
+        script.push(stream_text("try 2"))
+        script.push(stream_text("try 3"))
+        let options = open_mock(dir.path(), script)
+        let argv: Vec<str> = Vec.new()
+        argv.push("node")
+        argv.push("-e")
+        argv.push("process.exit(1)")
+        options.verify_argv = .Some(argv)
+        options.max_continuations = .Some(2)
+        let rt = create_runtime(options)?
+        let driven = drive(move rt, run_options("edit and verify"))?
+        rt = driven.runtime
+        let res = driven.result
+        assert res.stop_reason == "verify_failed_budget"
+        assert !res.ok
+    }
+}
+
+test "FS tools: grep and read auto-approve, edit gates write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-fs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        loop_put_file("${dir.path()}/app.js", "line1\nconst target = \"old\";\nline3\n")?
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("g1", "fs_grep", "{\"pattern\":\"target\"}"))
+        script.push(stream_tool("r1", "fs_read", "{\"path\":\"app.js\",\"startLine\":2,\"endLine\":2}"))
+        script.push(stream_tool("e1", "fs_edit", "{\"path\":\"app.js\",\"oldText\":\"const target = \\\"old\\\";\",\"newText\":\"const target = \\\"new\\\";\"}"))
+        script.push(stream_text("updated target"))
+        let rt = create_runtime(open_mock(dir.path(), script))?
+        let driven = drive(move rt, run_options("update target"))?
+        rt = driven.runtime
+        let res = driven.result
+        assert res.ok
+        assert rt.prompt.calls == 1
+        assert std.sys.Fs.read_text("${dir.path()}/app.js")? == "line1\nconst target = \"new\";\nline3\n"
+        assert rt.session.find("fs/write").len() == 1
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "replay: week1 fixture writes hello.txt and validates" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-replay")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = runtime_options(dir.path())
+        options.provider = "replay"
+        options.fixture_path = .Some("apps/cl4r1t4s-harness/fixtures/week1-hello.jsonl")
+        options.session_path = .Some("${dir.path()}/s.jsonl")
+        options.session_id = .Some("replay")
+        options.now = .Some(LOOP_NOW)
+        options.approval = allow_tool()
+        options.model = .Some("gpt-4o-mini")
+        let rt = create_runtime(options)?
+        let driven = drive(move rt, run_options("Create hello.txt then read it"))?
+        rt = driven.runtime
+        let res = driven.result
+        assert res.ok
+        assert res.text == "Done: hello.txt contains hello world."
+        assert std.sys.Fs.read_text("${dir.path()}/hello.txt")? == "hello world\n"
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+priv fn runtime_sse(parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts { out.push(part) }
+    out
+}
+
+test "D2: Anthropic runtime turn preserves providerContent and validates replay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-anth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        loop_put_file("${dir.path()}/a.txt", "hello-anthropic")?
+        let first_parts: Vec<str> = Vec.new()
+        first_parts.push(sse_pair("message_start", "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}"))
+        first_parts.push(sse_pair("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}"))
+        first_parts.push(sse_pair("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"need file\"}}"))
+        first_parts.push(sse_pair("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_rt\"}}"))
+        first_parts.push(sse_pair("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"))
+        first_parts.push(sse_pair("content_block_start", "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_rt\",\"name\":\"fs_read\",\"input\":{}}}"))
+        first_parts.push(sse_pair("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}"))
+        first_parts.push(sse_pair("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":1}"))
+        first_parts.push(sse_pair("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}"))
+        first_parts.push(sse_pair("message_stop", "{\"type\":\"message_stop\"}"))
+        let second_parts: Vec<str> = Vec.new()
+        second_parts.push(sse_pair("message_start", "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":8,\"output_tokens\":1}}}"))
+        second_parts.push(sse_pair("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"))
+        second_parts.push(sse_pair("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}"))
+        second_parts.push(sse_pair("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"))
+        second_parts.push(sse_pair("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}"))
+        second_parts.push(sse_pair("message_stop", "{\"type\":\"message_stop\"}"))
+        let replies: Vec<HttpReply> = Vec.new()
+        replies.push(HttpReply { status: 200, body: runtime_sse(first_parts) })
+        replies.push(HttpReply { status: 200, body: runtime_sse(second_parts) })
+        let options = runtime_options(dir.path())
+        options.provider = "anthropic"
+        options.api_key = .Some("anth-runtime-key")
+        options.model = .Some("claude-sonnet-5-5")
+        options.http_replies = replies
+        options.session_path = .Some("${dir.path()}/s.jsonl")
+        options.session_id = .Some("anth")
+        options.now = .Some(LOOP_NOW)
+        let rt = create_runtime(options)?
+        assert rt.inner_kind() == "anthropic"
+        let driven = drive(move rt, run_options("read a.txt"))?
+        rt = driven.runtime
+        assert driven.result.ok
+        assert driven.result.text == "done"
+        let calls = rt.http_calls()
+        assert calls.len() == 2
+        assert calls[0].body.contains("cache_control")
+        assert calls[1].body.contains("sig_rt")
+        assert calls[1].body.contains("tool_use")
+        let derived = derive_messages(rt.session.entries(), ValidateOptions {})?
+        let saw = false
+        for msg in derived {
+            if msg.role == "assistant" && msg.provider_content is .Some(content) {
+                if std.json.encode(content).contains("sig_rt") { saw = true }
+            }
+        }
+        assert saw
+        assert (json_field_str(loop_event_data(rt.session.find("tool/result")[0]), "content") ?? "").contains("hello-anthropic")
+        assert json_field_u64(loop_event_data(rt.session.find("cache/usage")[1]), "cacheReadTokens") == .Some(8)
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "resume synthesizes an aborted result for a dangling tool call" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-resume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/s.jsonl"
+        let log = SessionLog.create(SessionCreate {
+            path: .Some(path.clone()),
+            workspace_root: dir.path(),
+            session_id: .Some("resume"),
+            now: LOOP_NOW,
+        })?
+        let call = std.json.object()
+        call.push("toolCallId", json_str("slow1"))
+        call.push("name", json_str("process_exec"))
+        call.push("argsRaw", json_str("{\"argv\":[\"node\"]}"))
+        let _ = log.append("tool/call", call.finish(), LOOP_NOW)?
+        assert find_dangling_tool_calls(log.entries()).len() == 1
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_text("resumed-ok"))
+        let options = open_mock(dir.path(), script)
+        options.resume_path = .Some(path.clone())
+        options.session_path = .None
+        let rt = create_runtime(options)?
+        let driven = drive(move rt, run_options("continue"))?
+        rt = driven.runtime
+        assert driven.result.ok
+        assert driven.result.text == "resumed-ok"
+        assert find_dangling_tool_calls(rt.session.entries()).len() == 0
+        assert rt.session.find("session/recovered").len() == 1
+        let results = rt.session.find("tool/result")
+        assert results.len() == 1
+        assert json_field_bool(loop_event_data(results[0]), "synthesized") == .Some(true)
+        assert json_field_bool(loop_event_data(results[0]), "aborted") == .Some(true)
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
