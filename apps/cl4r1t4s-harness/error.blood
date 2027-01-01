@@ -10,6 +10,8 @@ pub enum Error.Kind {
     Malformed,
     Json,
     Regex,
+    Sealed,
+    Derive,
 }
 
 /// Main package error: a kind plus a short message.
@@ -44,4 +46,12 @@ pub fn json_error(message: str) -> Error {
 
 pub fn regex_error(message: str) -> Error {
     Error { kind: .Regex, message: message.clone() }
+}
+
+pub fn sealed_error(message: str) -> Error {
+    Error { kind: .Sealed, message: message.clone() }
+}
+
+pub fn derive_fail(message: str) -> Error {
+    Error { kind: .Derive, message: message.clone() }
 }

@@ -1,0 +1,234 @@
+namespace clh
+
+pub const DAY_MS: i64 = 86400000
+pub const RAW_STREAM_MS: i64 = 7 * DAY_MS
+pub const TOOL_RESULT_MS: i64 = 30 * DAY_MS
+pub const SKELETON_MS: i64 = 365 * DAY_MS
+pub const PIN_MS: i64 = 90 * DAY_MS
+
+pub struct RetentionSummary {
+    pub header: std.json.Value
+    pub scrubbed_streams: u64
+    pub scrubbed_tool_results: u64
+    pub scrubbed_snapshot_tool_results: u64
+    pub expired_skeleton: u64
+    pub rehashed: u64
+    pub pin_expired: bool
+}
+
+pub struct RetentionResult {
+    pub header: std.json.Value
+    pub entries: Vec<std.json.Value>
+    pub summary: RetentionSummary
+}
+
+pub struct ScrubbedLog {
+    pub header: std.json.Value
+    pub entries: Vec<std.json.Value>
+    pub summary: RetentionSummary
+    pub text: str
+}
+
+priv fn parse_ms(text: str) -> i64 fails { Error } {
+    let ts = try { std.time.parse_rfc3339(text)? } catch { std.Malformed { .. } => fail malformed("invalid timestamp ${text}") }
+    ts.ns / 1000000
+}
+
+priv fn object_set(value: std.json.Value, key: str, next: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            let replaced = false
+            for i in 0..n {
+                if keys.get(i) == key {
+                    if !replaced { out.push(key, next) }
+                    replaced = true
+                } else {
+                    out.push(keys.get(i), values.get(i))
+                }
+            }
+            if !replaced { out.push(key, next) }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            out.push(key, next)
+        },
+    }
+    out.finish()
+}
+
+priv fn scrub_content(msg: std.json.Value) -> (std.json.Value, bool) {
+    let content = json_field_str(msg, "content") ?? return (msg.clone(), false)
+    if json_field_bool(msg, "contentScrubbed") ?? false { return (msg.clone(), false) }
+    let digest = sha256_hex(content)
+    let scrubbed = object_set(msg, "content", json_str("[scrubbed sha256:${digest}]"))
+    let with_hash = object_set(scrubbed, "contentSha256", json_str(digest))
+    (object_set(with_hash, "contentScrubbed", json_bool(true)), true)
+}
+
+priv fn rehash_entries(mut entries: Vec<std.json.Value>) -> u64 {
+    if entries.len() == 0 { return 0 }
+    let header = entries[0].clone()
+    let changed: u64 = 0
+    for i in 1..entries.len() {
+        let entry = entries[i]
+        let kind = json_field_str(entry, "type") ?? ""
+        if kind != "llm/request" && kind != "compaction" && kind != "session/seal" { continue }
+        let data = json_field(entry, "data") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        if kind == "llm/request" {
+            let prefix: Vec<std.json.Value> = Vec.new()
+            for j in 0..(i + 1) { prefix.push(entries[j].clone()) }
+            let messages = try { derive_messages(prefix, ValidateOptions {})? } catch { DeriveError { .. } => continue }
+            let payload_hash = payload_fingerprint(messages)
+            let template = json_field_str(data, "templateVersion") ?? (json_field_str(header, "promptTemplateVersion") ?? "")
+            let tools_hash = json_field_str(data, "toolsHash") ?? ""
+            let request_hash = request_fingerprint(template, tools_hash, payload_hash)
+            if (json_field_str(data, "payloadHash") ?? "") == payload_hash && (json_field_str(data, "requestHash") ?? "") == request_hash { continue }
+            let next = object_set(object_set(object_set(data, "payloadHash", json_str(payload_hash)), "requestHash", json_str(request_hash)), "rehashedForRetention", json_bool(true))
+            entries[i] = object_set(entry, "data", next)
+            changed += 1
+            continue
+        }
+        if kind == "compaction" {
+            let pre_prefix: Vec<std.json.Value> = Vec.new()
+            for j in 0..i { pre_prefix.push(entries[j].clone()) }
+            let post_prefix: Vec<std.json.Value> = Vec.new()
+            for j in 0..(i + 1) { post_prefix.push(entries[j].clone()) }
+            let pre_hash = try { payload_fingerprint(derive_messages(pre_prefix, ValidateOptions {})?) } catch { DeriveError { .. } => continue }
+            let post_hash = try { payload_fingerprint(derive_messages(post_prefix, ValidateOptions {})?) } catch { DeriveError { .. } => continue }
+            let pre_changed = if json_field_str(data, "preMessagesHash") is .Some(old) { old != pre_hash } else { false }
+            let post_changed = (json_field_str(data, "postMessagesHash") ?? "") != post_hash
+            if !pre_changed && !post_changed { continue }
+            let with_pre = if pre_changed { object_set(data, "preMessagesHash", json_str(pre_hash)) } else { data }
+            let next = object_set(object_set(with_pre, "postMessagesHash", json_str(post_hash)), "rehashedForRetention", json_bool(true))
+            entries[i] = object_set(entry, "data", next)
+            changed += 1
+            continue
+        }
+        let prefix: Vec<std.json.Value> = Vec.new()
+        for j in 0..(i + 1) { prefix.push(entries[j].clone()) }
+        let actual = try { payload_fingerprint(derive_messages(prefix, ValidateOptions {})?) } catch { DeriveError { .. } => continue }
+        if (json_field_str(data, "finalDerivedHash") ?? "") == actual { continue }
+        let next = object_set(object_set(data, "finalDerivedHash", json_str(actual)), "rehashedForRetention", json_bool(true))
+        entries[i] = object_set(entry, "data", next)
+        changed += 1
+    }
+    changed
+}
+
+pub fn apply_retention(entries: Vec<std.json.Value>, now_ms: i64, pinned_override: Option<bool>) -> RetentionResult fails { Error } {
+    if entries.len() == 0 { fail invalid_args("session log is empty") }
+    let header0 = entries[0]
+    let created_at = parse_ms(json_field_str(header0, "createdAt") ?? "")?
+    let age = now_ms - created_at
+    let pinned_flag = pinned_override ?? (json_field_bool(header0, "pinned") ?? false)
+    let pin_expired = pinned_flag && age > PIN_MS
+    let pinned_active = pinned_flag && age <= PIN_MS
+    let header = object_set(object_set(header0, "pinned", json_bool(if pin_expired { false } else { pinned_flag })), "pinExpired", json_bool(pin_expired))
+    let summary_streams: u64 = 0
+    let summary_tools: u64 = 0
+    let summary_snaps: u64 = 0
+    let summary_skel: u64 = 0
+    let out: Vec<std.json.Value> = Vec.new()
+    out.push(header.clone())
+    for i in 1..entries.len() {
+        let cloned = try { clone_json(entries[i])? } catch { std.json.Bad { .. } => fail json_error("cannot clone session entry") }
+        let ev_age = now_ms - parse_ms(json_field_str(cloned, "ts") ?? "")?
+        let kind = json_field_str(cloned, "type") ?? ""
+        let data = json_field(cloned, "data") ?? .Null
+        let next_data = data.clone()
+        if kind == "llm/stream" {
+            if !pinned_active && ev_age > RAW_STREAM_MS {
+                if json_field(data, "rawStream") is .Some(raw) {
+                    if raw is .List { items } {
+                        let digest = sha256_hex(std.json.encode(raw))
+                        let scrubbed_stream = std.json.object()
+                        scrubbed_stream.push("scrubbed", json_bool(true))
+                        scrubbed_stream.push("sha256", json_str(digest))
+                        scrubbed_stream.push("chunks", json_u64(items.len()))
+                        next_data = object_set(object_set(data, "rawStream", scrubbed_stream.finish()), "bodyScrubbed", json_bool(true))
+                        summary_streams += 1
+                    }
+                }
+            }
+        } else if kind == "tool/result" {
+            if !pinned_active && ev_age > TOOL_RESULT_MS {
+                let (msg, scrubbed) = scrub_content(data)
+                if scrubbed {
+                    next_data = msg
+                    summary_tools += 1
+                }
+            }
+        } else if kind == "compaction" {
+            if !pinned_active && ev_age > TOOL_RESULT_MS {
+                if json_field(data, "postMessages") is .Some(post) {
+                    if post is .List { items } {
+                        let rebuilt: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        let scrubbed_here: u64 = 0
+                        for j in 0..items.len() {
+                            let msg = items.get(j)
+                            if (json_field_str(msg, "role") ?? "") == "tool" {
+                                let (scrubbed_msg, did) = scrub_content(msg)
+                                if did { scrubbed_here += 1 }
+                                rebuilt.push(scrubbed_msg)
+                            } else {
+                                rebuilt.push(msg.clone())
+                            }
+                        }
+                        if scrubbed_here > 0 {
+                            next_data = object_set(data, "postMessages", .List { items: rebuilt })
+                            summary_snaps += scrubbed_here
+                        }
+                    }
+                }
+            }
+        }
+        let event = object_set(cloned, "data", next_data)
+        if ev_age > SKELETON_MS {
+            let original = json_field(event, "data") ?? .Null
+            let keep = std.json.object()
+            if kind == "llm/request" || kind == "compaction" || kind == "tool/call" || kind == "tool/result" {
+                keep.push("scrubbedAfterRetention", json_bool(true))
+            }
+            if kind == "llm/request" {
+                if json_field_str(original, "templateVersion") is .Some(tv) { keep.push("templateVersion", json_str(tv)) }
+                if json_field_str(original, "toolsHash") is .Some(th) { keep.push("toolsHash", json_str(th)) }
+            }
+            if kind == "compaction" {
+                if json_field(original, "postMessages") is .Some(post) {
+                    keep.push("postMessages", post)
+                    if json_field_str(original, "preMessagesHash") is .Some(pre) { keep.push("preMessagesHash", json_str(pre)) }
+                    if json_field_str(original, "postMessagesHash") is .Some(hash) { keep.push("postMessagesHash", json_str(hash)) }
+                }
+            }
+            out.push(object_set(event, "data", keep.finish()))
+            summary_skel += 1
+        } else {
+            out.push(event.clone())
+        }
+    }
+    let touched = summary_streams + summary_tools + summary_snaps + summary_skel > 0
+    let rehashed = if touched { rehash_entries(mut out) } else { 0 }
+    let summary = RetentionSummary {
+        header: header.clone(),
+        scrubbed_streams: summary_streams,
+        scrubbed_tool_results: summary_tools,
+        scrubbed_snapshot_tool_results: summary_snaps,
+        expired_skeleton: summary_skel,
+        rehashed,
+        pin_expired,
+    }
+    RetentionResult { header, entries: out, summary }
+}
+
+pub fn write_scrubbed_log(log: SessionLog, now_ms: i64, pinned_override: Option<bool>) -> ScrubbedLog fails { Error } {
+    let result = apply_retention(log.entries(), now_ms, pinned_override)?
+    let lines: Vec<str> = Vec.new()
+    for entry in result.entries { lines.push(std.json.encode(entry)) }
+    ScrubbedLog {
+        header: result.header,
+        entries: result.entries,
+        summary: result.summary,
+        text: "${std.text.join(lines, "\n")}\n",
+    }
+}

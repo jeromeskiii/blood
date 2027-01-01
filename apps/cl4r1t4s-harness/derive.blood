@@ -1,0 +1,369 @@
+namespace clh
+
+pub const DERIVE_VERSION: u64 = 1
+pub const PROMPT_TEMPLATE_VERSION: str = "clh-prompt-1"
+
+pub struct DeriveError {
+    pub code: str
+    pub message: str
+}
+
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub args_raw: str
+}
+
+pub struct Message {
+    pub role: str
+    pub content: str
+    pub tool_calls: Option<Vec<ToolCall>> = .None
+    pub provider_content: Option<std.json.Value> = .None
+    pub tool_call_id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub is_error: Option<bool> = .None
+    pub aborted: Option<bool> = .None
+    pub content_sha256: Option<str> = .None
+    pub content_scrubbed: Option<bool> = .None
+}
+
+pub struct ValidateCheck {
+    pub seq: u64
+    pub kind: str
+    pub ok: bool
+    pub expected: Option<str> = .None
+    pub actual: Option<str> = .None
+}
+
+pub struct ValidateError {
+    pub message: str
+    pub seq: Option<u64> = .None
+    pub expected: Option<str> = .None
+    pub actual: Option<str> = .None
+}
+
+pub struct ValidateReport {
+    pub ok: bool
+    pub checks: Vec<ValidateCheck>
+    pub errors: Vec<ValidateError>
+}
+
+@derive(Copy)
+pub struct ValidateOptions {
+    pub allow_any_version: bool = false
+    pub derive: Option<fn(move Vec<std.json.Value>) -> Vec<Message>> = .None
+}
+
+priv fn derive_error(code: str, message: str) -> DeriveError {
+    DeriveError { code: code.clone(), message: message.clone() }
+}
+
+priv fn data_of(entry: std.json.Value) -> std.json.Value {
+    json_field(entry, "data") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn entry_type(entry: std.json.Value) -> str {
+    json_field_str(entry, "type") ?? ""
+}
+
+priv fn push_if_meaningful(mut messages: Vec<Message>, move msg: Message) {
+    if msg.role == "assistant" {
+        let has_tools = if msg.tool_calls is .Some(calls) { calls.len() > 0 } else { false }
+        if msg.content.is_empty() && !has_tools { return }
+    }
+    messages.push(move msg)
+}
+
+priv fn tool_calls_of(assistant: std.json.Value) -> Option<Vec<ToolCall>> {
+    let calls_v = json_field(assistant, "toolCalls") ?? return .None
+    match calls_v {
+        .List { items } => {
+            if items.len() == 0 { return .None }
+            let calls: Vec<ToolCall> = Vec.new()
+            for i in 0..items.len() {
+                let call = items.get(i)
+                calls.push(ToolCall {
+                    id: json_field_str(call, "id") ?? "",
+                    name: json_field_str(call, "name") ?? "",
+                    args_raw: json_field_str(call, "argsRaw") ?? "",
+                })
+            }
+            .Some(calls)
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn message_from_value(value: std.json.Value) -> Message {
+    let tool_calls: Option<Vec<ToolCall>> = .None
+    if json_field(value, "toolCalls") is .Some(raw) {
+        if raw is .List { items } {
+            let calls: Vec<ToolCall> = Vec.new()
+            for i in 0..items.len() {
+                let call = items.get(i)
+                calls.push(ToolCall {
+                    id: json_field_str(call, "id") ?? "",
+                    name: json_field_str(call, "name") ?? "",
+                    args_raw: json_field_str(call, "argsRaw") ?? "",
+                })
+            }
+            tool_calls = .Some(calls)
+        }
+    }
+    Message {
+        role: json_field_str(value, "role") ?? "",
+        content: json_field_str(value, "content") ?? "",
+        tool_calls,
+        provider_content: json_field(value, "providerContent"),
+        tool_call_id: json_field_str(value, "toolCallId"),
+        name: json_field_str(value, "name"),
+        is_error: json_field_bool(value, "isError"),
+        aborted: json_field_bool(value, "aborted"),
+        content_sha256: json_field_str(value, "contentSha256"),
+        content_scrubbed: json_field_bool(value, "contentScrubbed"),
+    }
+}
+
+pub fn message_value(msg: Message) -> std.json.Value {
+    let out = std.json.object()
+    out.push("role", json_str(msg.role))
+    out.push("content", json_str(msg.content))
+    if msg.tool_calls is .Some(calls) {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for call in calls {
+            let one = std.json.object()
+            one.push("id", json_str(call.id))
+            one.push("name", json_str(call.name))
+            one.push("argsRaw", json_str(call.args_raw))
+            items.push(one.finish())
+        }
+        out.push("toolCalls", .List { items })
+    }
+    if msg.provider_content is .Some(content) { out.push("providerContent", content) }
+    if msg.tool_call_id is .Some(id) { out.push("toolCallId", json_str(id)) }
+    if msg.name is .Some(name) { out.push("name", json_str(name)) }
+    if msg.is_error is .Some(flag) { out.push("isError", json_bool(flag)) }
+    if msg.aborted is .Some(flag) { out.push("aborted", json_bool(flag)) }
+    if msg.content_sha256 is .Some(digest) { out.push("contentSha256", json_str(digest)) }
+    if msg.content_scrubbed is .Some(flag) { out.push("contentScrubbed", json_bool(flag)) }
+    out.finish()
+}
+
+pub fn messages_value(messages: Vec<Message>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for msg in messages { items.push(message_value(msg)) }
+    .List { items }
+}
+
+/// v1 derivation. This is the only place messages are derived from the log.
+pub fn derive_v1(entries: Vec<std.json.Value>) -> Vec<Message> fails { DeriveError } {
+    let messages: Vec<Message> = Vec.new()
+    for entry in entries {
+        let kind = entry_type(entry)
+        if kind == "header" { continue }
+        let data = data_of(entry)
+        if kind == "system" {
+            messages.push(Message { role: "system", content: json_field_str(data, "text") ?? "" })
+        } else if kind == "user/input" {
+            messages.push(Message { role: "user", content: json_field_str(data, "text") ?? "" })
+        } else if kind == "context/delta" {
+            let text = json_field_str(data, "text") ?? ""
+            messages.push(Message { role: "user", content: "<context_delta>\n${text}\n</context_delta>" })
+        } else if kind == "context/pin" {
+            let path = json_field_str(data, "path") ?? ""
+            let content = json_field_str(data, "content") ?? ""
+            messages.push(Message { role: "user", content: "<pinned_file path=\"${path}\">\n${content}\n</pinned_file>" })
+        } else if kind == "llm/stream" {
+            if json_field(data, "assistant") is .Some(assistant) {
+                let message = Message {
+                    role: "assistant",
+                    content: json_field_str(assistant, "text") ?? "",
+                    tool_calls: tool_calls_of(assistant),
+                    provider_content: json_field(assistant, "providerContent"),
+                }
+                push_if_meaningful(mut messages, message)
+            }
+        } else if kind == "tool/result" {
+            messages.push(Message {
+                role: "tool",
+                content: json_field_str(data, "content") ?? "",
+                tool_call_id: .Some(json_field_str(data, "toolCallId") ?? ""),
+                name: .Some(json_field_str(data, "name") ?? ""),
+                is_error: .Some(json_field_bool(data, "isError") ?? false),
+                aborted: if json_field_bool(data, "aborted") ?? false { .Some(true) } else { .None },
+            })
+        } else if kind == "compaction" {
+            let seq = json_field_u64(entry, "seq") ?? 0
+            let post = json_field(data, "postMessages") ?? fail derive_error("COMPACTION_SNAPSHOT_MISSING", "compaction event seq=${seq} has no postMessages snapshot")
+            match post {
+                .List { items } => {
+                    messages.clear()
+                    for i in 0..items.len() { messages.push(message_from_value(items.get(i))) }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                    fail derive_error("COMPACTION_SNAPSHOT_MISSING", "compaction event seq=${seq} has no postMessages snapshot")
+                },
+            }
+        }
+    }
+    messages
+}
+
+pub fn derive_messages(entries: Vec<std.json.Value>, options: ValidateOptions) -> Vec<Message> fails { DeriveError } {
+    if entries.len() == 0 { fail derive_error("EMPTY_LOG", "session log is empty") }
+    let header = entries[0]
+    if entry_type(header) != "header" { fail derive_error("MISSING_HEADER", "first log line must be the header") }
+    match options.derive {
+        .None => {},
+        .Some(custom) => {
+            let copied: Vec<std.json.Value> = Vec.new()
+            for entry in entries { copied.push(entry.clone()) }
+            return custom(move copied)
+        }
+    }
+    let version = json_field_u64(header, "deriveVersion") ?? DERIVE_VERSION
+    if version != DERIVE_VERSION {
+        fail derive_error("UNSUPPORTED_DERIVE_VERSION", "derive version ${version} is not registered (current ${DERIVE_VERSION})")
+    }
+    derive_v1(entries)?
+}
+
+pub fn payload_fingerprint(messages: Vec<Message>) -> str {
+    sha256_hex(canonical_json(messages_value(messages)))
+}
+
+pub fn tools_fingerprint(tools: std.json.Value) -> str {
+    hash_value(tools)
+}
+
+pub fn request_fingerprint(template_version: str, tools_hash: str, payload_hash: str) -> str {
+    let obj = std.json.object()
+    obj.push("templateVersion", json_str(template_version))
+    obj.push("toolsHash", json_str(tools_hash))
+    obj.push("payloadHash", json_str(payload_hash))
+    hash_value(obj.finish())
+}
+
+pub fn estimate_tokens(messages: Vec<Message>) -> u64 {
+    let n = canonical_json(messages_value(messages)).len()
+    (n + 3) / 4
+}
+
+priv fn report_fail(mut report: ValidateReport, message: str, seq: Option<u64>, expected: Option<str>, actual: Option<str>) {
+    report.ok = false
+    report.errors.push(ValidateError { message: message.clone(), seq, expected: expected.clone(), actual: actual.clone() })
+}
+
+priv fn slice_entries(entries: Vec<std.json.Value>, end: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..end { out.push(entries[i].clone()) }
+    out
+}
+
+/// Replay validator: re-derive each step and compare fingerprints with recorded ones.
+pub fn validate_replay(entries: Vec<std.json.Value>, options: ValidateOptions) -> ValidateReport {
+    let report = ValidateReport { ok: true, checks: Vec.new(), errors: Vec.new() }
+    if entries.len() == 0 {
+        report_fail(mut report, "header/derive error: session log is empty", .Some(0), .None, .None)
+        return report
+    }
+    let header = entries[0]
+    if entry_type(header) != "header" {
+        report_fail(mut report, "header/derive error: missing header", .Some(0), .None, .None)
+        return report
+    }
+    let version = json_field_u64(header, "deriveVersion") ?? DERIVE_VERSION
+    if version != DERIVE_VERSION && options.derive is .None && !options.allow_any_version {
+        report_fail(mut report, "deriveVersion mismatch: log=${version} harness=${DERIVE_VERSION}", .Some(0), .None, .None)
+    }
+    let header_only = slice_entries(entries, 1)
+    try { let _ = derive_messages(header_only, options)? } catch {
+        DeriveError { message, .. } => {
+            report_fail(mut report, "header/derive error: ${message}", .Some(0), .None, .None)
+            return report
+        },
+    }
+
+    for i in 1..entries.len() {
+        let entry = entries[i]
+        let seq = json_field_u64(entry, "seq") ?? 0
+        if seq != i {
+            report_fail(mut report, "non-contiguous seq at index ${i}: seq=${seq}", .Some(seq), .None, .None)
+        }
+        let kind = entry_type(entry)
+        if kind != "llm/request" && kind != "compaction" && kind != "system" { continue }
+        let data = data_of(entry)
+        if kind == "system" {
+            if json_field_str(data, "templateVersion") is .Some(tv) {
+                let header_tv = json_field_str(header, "promptTemplateVersion") ?? ""
+                if tv != header_tv {
+                    report_fail(mut report, "system templateVersion mismatch: event=${tv} header=${header_tv}", .Some(seq), .None, .None)
+                }
+            }
+            continue
+        }
+        if kind == "llm/request" {
+            let derived = try { derive_messages(slice_entries(entries, i + 1), options)? } catch {
+                DeriveError { message, .. } => {
+                    report_fail(mut report, "derive failed at seq=${seq}: ${message}", .Some(seq), .None, .None)
+                    continue
+                },
+            }
+            let actual = payload_fingerprint(derived)
+            let expected = json_field_str(data, "payloadHash") ?? ""
+            let ok = actual == expected
+            report.checks.push(ValidateCheck { seq, kind: "llm/request", ok, expected: .Some(expected.clone()), actual: .Some(actual.clone()) })
+            if !ok { report_fail(mut report, "payload fingerprint mismatch at seq=${seq}", .Some(seq), .Some(expected.clone()), .Some(actual)) }
+            let template = json_field_str(data, "templateVersion") ?? (json_field_str(header, "promptTemplateVersion") ?? "")
+            let tools_hash = json_field_str(data, "toolsHash") ?? ""
+            let expected_request = request_fingerprint(template, tools_hash, expected)
+            let recorded = json_field_str(data, "requestHash") ?? ""
+            let req_ok = expected_request == recorded
+            report.checks.push(ValidateCheck { seq, kind: "llm/request-hash", ok: req_ok })
+            if !req_ok { report_fail(mut report, "request fingerprint mismatch at seq=${seq}", .Some(seq), .None, .None) }
+            continue
+        }
+        let pre = try { derive_messages(slice_entries(entries, i), options)? } catch {
+            DeriveError { message, .. } => {
+                report_fail(mut report, "compaction check failed at seq=${seq}: ${message}", .Some(seq), .None, .None)
+                continue
+            },
+        }
+        let pre_hash = payload_fingerprint(pre)
+        let recorded_pre = json_field_str(data, "preMessagesHash")
+        let pre_ok = if recorded_pre is .Some(want) { pre_hash == want } else { true }
+        report.checks.push(ValidateCheck { seq, kind: "compaction-pre", ok: pre_ok })
+        if !pre_ok { report_fail(mut report, "compaction pre-snapshot mismatch at seq=${seq}", .Some(seq), recorded_pre, .Some(pre_hash)) }
+        let post = try { derive_messages(slice_entries(entries, i + 1), options)? } catch {
+            DeriveError { message, .. } => {
+                report_fail(mut report, "compaction check failed at seq=${seq}: ${message}", .Some(seq), .None, .None)
+                continue
+            },
+        }
+        let post_hash = payload_fingerprint(post)
+        let recorded_post = json_field_str(data, "postMessagesHash") ?? ""
+        let post_ok = post_hash == recorded_post
+        report.checks.push(ValidateCheck { seq, kind: "compaction-post", ok: post_ok })
+        if !post_ok { report_fail(mut report, "compaction snapshot mismatch at seq=${seq}", .Some(seq), .Some(recorded_post), .Some(post_hash)) }
+    }
+
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry_type(entry) != "session/seal" { continue }
+        let data = data_of(entry)
+        if json_field_str(data, "finalDerivedHash") is .Some(expected) {
+            let seq = json_field_u64(entry, "seq") ?? 0
+            let derived = try { derive_messages(slice_entries(entries, i + 1), options)? } catch {
+                DeriveError { message, .. } => {
+                    report_fail(mut report, "final derive failed: ${message}", .None, .None, .None)
+                    break
+                },
+            }
+            let actual = payload_fingerprint(derived)
+            let ok = actual == expected
+            report.checks.push(ValidateCheck { seq, kind: "final", ok })
+            if !ok { report_fail(mut report, "final derived hash mismatch", .Some(seq), .Some(expected), .Some(actual)) }
+        }
+    }
+    report
+}

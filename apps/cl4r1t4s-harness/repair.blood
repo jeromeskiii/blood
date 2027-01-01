@@ -1,0 +1,112 @@
+namespace clh
+
+pub struct DanglingCall {
+    pub id: str
+    pub name: str
+    pub stream_seq: Option<u64>
+    pub called: bool
+    pub has_result: bool
+}
+
+priv fn dangling_index(calls: Vec<DanglingCall>, id: str) -> Option<u64> {
+    for i in 0..calls.len() {
+        if calls[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find_dangling_tool_calls(entries: Vec<std.json.Value>) -> Vec<DanglingCall> {
+    let calls: Vec<DanglingCall> = Vec.new()
+    for i in 1..entries.len() {
+        let entry = entries[i]
+        let kind = json_field_str(entry, "type") ?? ""
+        let data = json_field(entry, "data") ?? .Null
+        if kind == "llm/stream" {
+            if json_field(data, "assistant") is .Some(assistant) {
+                if json_field(assistant, "toolCalls") is .Some(raw) {
+                    if raw is .List { items } {
+                        for j in 0..items.len() {
+                            let call = items.get(j)
+                            let id = json_field_str(call, "id") ?? ""
+                            if dangling_index(calls, id) is .None {
+                                calls.push(DanglingCall {
+                                    id,
+                                    name: json_field_str(call, "name") ?? "",
+                                    stream_seq: json_field_u64(entry, "seq"),
+                                    called: false,
+                                    has_result: false,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        } else if kind == "tool/call" {
+            let id = json_field_str(data, "toolCallId") ?? ""
+            if dangling_index(calls, id) is .Some(idx) {
+                let old = calls[idx]
+                calls[idx] = DanglingCall { id: old.id.clone(), name: old.name.clone(), stream_seq: old.stream_seq, called: true, has_result: old.has_result }
+            } else {
+                calls.push(DanglingCall {
+                    id,
+                    name: json_field_str(data, "name") ?? "",
+                    stream_seq: .None,
+                    called: true,
+                    has_result: false,
+                })
+            }
+        } else if kind == "tool/result" {
+            let id = json_field_str(data, "toolCallId") ?? ""
+            if dangling_index(calls, id) is .Some(idx) {
+                let old = calls[idx]
+                calls[idx] = DanglingCall { id: old.id.clone(), name: old.name.clone(), stream_seq: old.stream_seq, called: old.called, has_result: true }
+            }
+        }
+    }
+    let out: Vec<DanglingCall> = Vec.new()
+    for call in calls {
+        if !call.has_result {
+            out.push(DanglingCall { id: call.id.clone(), name: call.name.clone(), stream_seq: call.stream_seq, called: call.called, has_result: call.has_result })
+        }
+    }
+    out
+}
+
+pub fn repair_tool_pairing(mut log: SessionLog, now: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Error } {
+    let dangling = find_dangling_tool_calls(log.entries())
+    if dangling.len() == 0 { return Vec.new() }
+    let ids: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for call in dangling { ids.push(json_str(call.id)) }
+    let recovered = std.json.object()
+    recovered.push("synthesizedFor", .List { items: ids })
+    let _ = log.append("session/recovered", recovered.finish(), now)?
+    let synthesized: Vec<std.json.Value> = Vec.new()
+    for call in dangling {
+        let error = std.json.object()
+        error.push("code", json_str("TOOL_ABORTED"))
+        error.push("message", json_str("Tool call was interrupted before completion (crash recovery). Treat its effect as unknown."))
+        error.push("toolCallId", json_str(call.id))
+        error.push("tool", json_str(call.name))
+        let payload = std.json.object()
+        payload.push("ok", json_bool(false))
+        payload.push("error", error.finish())
+        payload.push("aborted", json_bool(true))
+        payload.push("synthesized", json_bool(true))
+        let meta = std.json.object()
+        meta.push("crashRepair", json_bool(true))
+        let ui = std.json.object()
+        ui.push("summary", json_str("${call.name}: aborted (synthesized on recovery)"))
+        ui.push("synthesized", json_bool(true))
+        let data = std.json.object()
+        data.push("toolCallId", json_str(call.id))
+        data.push("name", json_str(call.name))
+        data.push("content", json_str(canonical_json(payload.finish())))
+        data.push("isError", json_bool(true))
+        data.push("aborted", json_bool(true))
+        data.push("synthesized", json_bool(true))
+        data.push("meta", meta.finish())
+        data.push("ui", ui.finish())
+        synthesized.push(log.append("tool/result", data.finish(), now)?)
+    }
+    synthesized
+}

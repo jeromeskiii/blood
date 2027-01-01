@@ -5,3 +5,94 @@ pub fn sha256_hex(text: str) -> str {
     let bytes: Vec<u8> = std.bytes.of_str(text)
     std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
 }
+
+pub fn json_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+pub fn json_bool(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+pub fn json_u64(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+pub fn clone_json(value: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(std.json.encode(value))?
+}
+
+pub fn json_field_str(value: std.json.Value, key: str) -> Option<str> {
+    if std.json.Value.get_view(value, key) is .Some(found) { return found.as_str() }
+    .None
+}
+
+pub fn json_field_bool(value: std.json.Value, key: str) -> Option<bool> {
+    if std.json.Value.get_view(value, key) is .Some(found) { return found.as_bool() }
+    .None
+}
+
+pub fn json_field_u64(value: std.json.Value, key: str) -> Option<u64> {
+    if std.json.Value.get_view(value, key) is .Some(found) { return found.as_u64() }
+    .None
+}
+
+pub fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(value, key)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn canonical_write(value: std.json.Value, mut out: str) {
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => out.push(if flag { "true" } else { "false" }),
+        .Number { value: num } => out.push(num.text),
+        .Str { .. } => out.push(std.json.encode(value)),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                canonical_write(items.get(i), mut out)
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            let order: Vec<u64> = Vec.new()
+            for i in 0..n { order.push(i) }
+            order.sort_by(|a: u64, b: u64| -> Ordering {
+                let left = keys.get(a)
+                let right = keys.get(b)
+                if left < right { Ordering.Less } else if left > right { Ordering.Greater } else { Ordering.Equal }
+            })
+            out.push("{")
+            let wrote: u64 = 0
+            let seen = Set.new<str>()
+            for idx in order {
+                let key = keys.get(idx)
+                if seen.contains(key) { continue }
+                let last: u64 = idx
+                for j in 0..n {
+                    if keys.get(j) == key { last = j }
+                }
+                seen.insert(key.clone())
+                if wrote > 0 { out.push(",") }
+                out.push(std.json.encode(json_str(key)))
+                out.push(":")
+                canonical_write(values.get(last), mut out)
+                wrote += 1
+            }
+            out.push("}")
+        },
+    }
+}
+
+/// Deterministic JSON with sorted object keys, matching Node `canonicalJson`.
+pub fn canonical_json(value: std.json.Value) -> str {
+    let out = ""
+    canonical_write(value, mut out)
+    out
+}
+
+pub fn hash_value(value: std.json.Value) -> str {
+    sha256_hex(canonical_json(value))
+}
