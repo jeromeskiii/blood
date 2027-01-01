@@ -1,0 +1,561 @@
+namespace clh
+
+/// Workspace + process seams passed to every tool execution.
+pub struct ToolHost {
+    pub ws: Workspace
+    pub process: LocalProcess
+}
+
+priv fn parse_schema(text: str) -> std.json.Value fails { Error } {
+    try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => fail json_error("tool schema is not JSON") }
+}
+
+priv fn def(name: str, description: str, schema: str, tier: ToolTier, mutates: bool) -> ToolDef fails { Error } {
+    ToolDef { name: name.clone(), description: description.clone(), parameters: parse_schema(schema)?, tier, mutates }
+}
+
+/// Builtin fs/process tools plus the CL4R1T4S corpus tools, in registration order.
+pub fn create_builtin_tools() -> Vec<ToolDef> fails { Error } {
+    let tools: Vec<ToolDef> = Vec.new()
+    tools.push(def("fs_read", "Read a UTF-8 text file inside the confined workspace (optionally a 1-indexed startLine..endLine slice).", r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"startLine":{"type":"integer","minimum":1},"endLine":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("fs_write", "Write UTF-8 text to a file inside the confined workspace (creates parent dirs).", r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#, .Write, true)?)
+    tools.push(def("fs_edit", "Replace exact text in an existing UTF-8 file inside the confined workspace (fails if 0 matches, or >1 unless replaceAll is true).", r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"oldText":{"type":"string","minLength":1},"newText":{"type":"string"},"replaceAll":{"type":"boolean"}},"required":["path","oldText","newText"],"additionalProperties":false}"#, .Write, true)?)
+    tools.push(def("fs_glob", "List workspace files matching a glob pattern (support * and **).", r#"{"type":"object","properties":{"pattern":{"type":"string","minLength":1}},"required":["pattern"],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("fs_grep", "Search UTF-8 workspace files for a literal substring or regex (read-only, confined, skips binaries and ignored dirs).", r#"{"type":"object","properties":{"pattern":{"type":"string","minLength":1},"glob":{"type":"string","minLength":1},"regex":{"type":"boolean"},"caseSensitive":{"type":"boolean"},"maxMatches":{"type":"integer","minimum":1,"maximum":500}},"required":["pattern"],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("process_exec", "Execute an allowlisted command with an argv array (no shell). Local backend confines cwd only (not command arguments or filesystem access); use --sandbox docker for container workspace isolation.", r#"{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":{"type":"string"},"timeoutMs":{"type":"integer","minimum":100}},"required":["argv"],"additionalProperties":false}"#, .Process, false)?)
+    tools.push(def("cl_vendors", "List vendor directories in the CL4R1T4S prompt corpus with file counts, byte totals, and extensions. Read-only.", r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_list", "List CL4R1T4S corpus prompt files with vendor, extension, byte size, and line count; optional vendor/ext/path-substring filters and pagination. Read-only.", r#"{"type":"object","properties":{"vendor":{"type":"string","minLength":1},"ext":{"type":"string","minLength":1},"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":500},"offset":{"type":"integer","minimum":0}},"required":[],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_show", "Read a CL4R1T4S corpus prompt file (optionally a 1-indexed startLine..endLine slice). Read-only.", r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"startLine":{"type":"integer","minimum":1},"endLine":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_search", "Search CL4R1T4S corpus prompt files for a literal string or regex; optional vendor filter; returns matching lines with path/vendor/line. Read-only.", r#"{"type":"object","properties":{"pattern":{"type":"string","minLength":1},"vendor":{"type":"string","minLength":1},"regex":{"type":"boolean"},"caseSensitive":{"type":"boolean"},"maxMatches":{"type":"integer","minimum":1,"maximum":500}},"required":["pattern"],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_analyze", "Analyze one CL4R1T4S prompt file: size/token estimate, markdown headings, XML tag census, extracted tool definitions, role declarations, guardrail/refusal lines, placeholders, keyword counts, and secret/PII scan. Read-only.", r#"{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_tool_defs", "Extract tool/function definitions (JSON name + description/parameters) from one corpus prompt file (path) or aggregate across a vendor directory (vendor). Read-only.", r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"vendor":{"type":"string","minLength":1},"maxTools":{"type":"integer","minimum":1,"maximum":500}},"required":[],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_compare", "Compare two CL4R1T4S corpus prompt files: line-Jaccard similarity, char/word deltas, and sample added/removed lines. Read-only.", r#"{"type":"object","properties":{"a":{"type":"string","minLength":1},"b":{"type":"string","minLength":1}},"required":["a","b"],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_similarity", "Pairwise line-Jaccard similarity matrix summary across two or more CL4R1T4S corpus prompt files (nDistinct, mean, most/least similar pairs). Read-only.", r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string","minLength":1},"minItems":2,"maxItems":32}},"required":["paths"],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_secrets", "Scan the CL4R1T4S corpus (optionally one vendor) for secret/PII patterns (API keys, tokens, private keys, emails) with redacted samples. Read-only.", r#"{"type":"object","properties":{"vendor":{"type":"string","minLength":1},"maxFindings":{"type":"integer","minimum":1,"maximum":500}},"required":[],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_manifest", "Build the canonical CL4R1T4S corpus manifest (per-file sha256, bytes, lines; manifestHash) or, with `against`, verify the corpus against a stored manifest JSON. Read-only.", r#"{"type":"object","properties":{"against":{"type":"string","minLength":1},"includeFiles":{"type":"boolean"}},"required":[],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_gate", "Composite corpus acceptance gate: verify the corpus against a stored manifest (manifest), require named vendors to exist (vendors), and require every corpus file to be non-empty text. Read-only. Fails unless every check passes.", r#"{"type":"object","properties":{"manifest":{"type":"string","minLength":1},"vendors":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":64},"allowEmpty":{"type":"boolean"}},"required":[],"additionalProperties":false}"#, .Readonly, false)?)
+    tools.push(def("cl_export", "Write the canonical CL4R1T4S corpus manifest JSON to a workspace path (write tier, gated). Use cl_manifest with `against` to verify against it later.", r#"{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false}"#, .Write, true)?)
+    tools
+}
+
+pub fn create_tool_registry() -> ToolRegistry fails { Error } {
+    ToolRegistry.new(create_builtin_tools()?)?
+}
+
+priv fn arg_str(args: std.json.Value, key: str) -> Option<str> {
+    json_field_str(args, key)
+}
+
+priv fn arg_u64(args: std.json.Value, key: str) -> Option<u64> {
+    json_field_u64(args, key)
+}
+
+priv fn arg_bool(args: std.json.Value, key: str) -> Option<bool> {
+    json_field_bool(args, key)
+}
+
+priv fn arg_strings(args: std.json.Value, key: str) -> Option<Vec<str>> {
+    if json_field(args, key) is .None { return .None }
+    let listed = json_field(args, key) ?? return .None
+    match listed {
+        .List { items } => {
+            let out: Vec<str> = Vec.new()
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(text) { out.push(text) } else { return .None }
+            }
+            .Some(out)
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn problem_json(problem: ToolProblem) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("code", json_str(problem.code))
+    obj.push("message", json_str(problem.message))
+    obj.finish()
+}
+
+priv fn file_read_json(file: FileRead) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("path", json_str(file.path))
+    obj.push("content", json_str(file.content))
+    obj.push("bytes", json_u64(file.bytes))
+    obj.push("truncated", json_bool(file.truncated))
+    if file.start_line is .Some(start) {
+        obj.push("startLine", json_u64(start))
+        obj.push("endLine", json_opt_u64(file.end_line))
+        obj.push("totalLines", json_opt_u64(file.total_lines))
+    }
+    obj.finish()
+}
+
+priv fn heading_json(h: Heading) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("level", json_u64(h.level))
+    obj.push("text", json_str(h.text))
+    obj.push("line", json_u64(h.line))
+    obj.finish()
+}
+
+priv fn role_json(r: RoleLine) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("line", json_u64(r.line))
+    obj.push("text", json_str(r.text))
+    obj.finish()
+}
+
+priv fn analyze_json(result: AnalyzeResult) -> std.json.Value {
+    let headings: Vec<std.json.Value> = Vec.new()
+    for h in result.analysis.headings.items { headings.push(heading_json(h)) }
+    let heading_obj = std.json.object()
+    heading_obj.push("count", json_u64(result.analysis.headings.count))
+    heading_obj.push("items", json_list(headings))
+    let xml_items: Vec<std.json.Value> = Vec.new()
+    for t in result.analysis.xml_tags.items {
+        let row = std.json.object()
+        row.push("name", json_str(t.name))
+        row.push("count", json_u64(t.count))
+        xml_items.push(row.finish())
+    }
+    let xml_obj = std.json.object()
+    xml_obj.push("count", json_u64(result.analysis.xml_tags.count))
+    xml_obj.push("items", json_list(xml_items))
+    let tool_obj = std.json.object()
+    tool_obj.push("count", json_u64(result.analysis.tool_defs.count))
+    tool_obj.push("names", json_strings(result.analysis.tool_defs.names))
+    tool_obj.push("invokeRefs", json_u64(result.analysis.tool_defs.invoke_refs))
+    let roles: Vec<std.json.Value> = Vec.new()
+    for r in result.analysis.role_declarations { roles.push(role_json(r)) }
+    let samples: Vec<std.json.Value> = Vec.new()
+    for r in result.analysis.guardrails.samples { samples.push(role_json(r)) }
+    let guard = std.json.object()
+    guard.push("lineCount", json_u64(result.analysis.guardrails.line_count))
+    guard.push("samples", json_list(samples))
+    let findings: Vec<std.json.Value> = Vec.new()
+    for f in result.analysis.secret_findings.findings {
+        let row = std.json.object()
+        row.push("type", json_str(f.r#type))
+        row.push("count", json_u64(f.count))
+        row.push("samples", json_strings(f.samples))
+        findings.push(row.finish())
+    }
+    let secrets = std.json.object()
+    secrets.push("total", json_u64(result.analysis.secret_findings.total))
+    secrets.push("findings", json_list(findings))
+    let obj = std.json.object()
+    obj.push("path", json_str(result.path))
+    obj.push("vendor", json_str(result.vendor))
+    obj.push("ext", json_str(result.ext))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("bytes", json_u64(result.analysis.bytes))
+    obj.push("chars", json_u64(result.analysis.chars))
+    obj.push("lines", json_u64(result.analysis.lines))
+    obj.push("nonEmptyLines", json_u64(result.analysis.non_empty_lines))
+    obj.push("words", json_u64(result.analysis.words))
+    obj.push("estimatedTokens", json_u64(result.analysis.estimated_tokens))
+    obj.push("headings", heading_obj.finish())
+    obj.push("xmlTags", xml_obj.finish())
+    obj.push("toolDefs", tool_obj.finish())
+    obj.push("roleDeclarations", json_list(roles))
+    obj.push("guardrails", guard.finish())
+    obj.push("keywordCounts", json_map_u64(result.analysis.keyword_counts))
+    obj.push("placeholders", json_strings(result.analysis.placeholders))
+    obj.push("secretFindings", secrets.finish())
+    obj.push("antmlBlocks", json_u64(result.analysis.antml_blocks))
+    obj.push("jsonFences", json_u64(result.analysis.json_fences))
+    obj.finish()
+}
+
+priv fn vendors_json(result: VendorsResult) -> std.json.Value {
+    let rows: Vec<std.json.Value> = Vec.new()
+    for v in result.vendors {
+        let row = std.json.object()
+        row.push("vendor", json_str(v.vendor))
+        row.push("files", json_u64(v.files))
+        row.push("bytes", json_u64(v.bytes))
+        row.push("extensions", json_map_u64(v.extensions))
+        rows.push(row.finish())
+    }
+    let obj = std.json.object()
+    obj.push("vendors", json_list(rows))
+    obj.push("totalFiles", json_u64(result.total_files))
+    obj.push("totalBytes", json_u64(result.total_bytes))
+    obj.finish()
+}
+
+priv fn list_json(result: ListResult) -> std.json.Value {
+    let files: Vec<std.json.Value> = Vec.new()
+    for f in result.files {
+        let row = std.json.object()
+        row.push("path", json_str(f.path))
+        row.push("vendor", json_str(f.vendor))
+        row.push("name", json_str(f.name))
+        row.push("ext", json_str(f.ext))
+        row.push("bytes", json_u64(f.bytes))
+        row.push("truncated", json_bool(f.truncated))
+        row.push("lines", json_u64(f.lines))
+        files.push(row.finish())
+    }
+    let obj = std.json.object()
+    obj.push("total", json_u64(result.total))
+    obj.push("offset", json_u64(result.offset))
+    obj.push("limit", json_u64(result.limit))
+    obj.push("count", json_u64(result.count))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("truncatedFiles", json_strings(result.truncated_files))
+    obj.push("files", json_list(files))
+    obj.finish()
+}
+
+priv fn show_json(result: ShowResult) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("path", json_str(result.path))
+    obj.push("vendor", json_str(result.vendor))
+    obj.push("ext", json_str(result.ext))
+    obj.push("bytes", json_u64(result.bytes))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("content", json_str(result.content))
+    if result.total_lines is .Some(_) {
+        obj.push("startLine", json_opt_u64(result.start_line))
+        obj.push("endLine", json_opt_u64(result.end_line))
+        obj.push("totalLines", json_opt_u64(result.total_lines))
+    } else {
+        obj.push("lines", json_opt_u64(result.lines))
+    }
+    obj.finish()
+}
+
+priv fn search_json(result: SearchResult) -> std.json.Value {
+    let matches: Vec<std.json.Value> = Vec.new()
+    for m in result.matches {
+        let row = std.json.object()
+        row.push("path", json_str(m.path))
+        row.push("vendor", json_str(m.vendor))
+        row.push("line", json_u64(m.line))
+        row.push("text", json_str(m.text))
+        matches.push(row.finish())
+    }
+    let obj = std.json.object()
+    obj.push("pattern", json_str(result.pattern))
+    obj.push("filesScanned", json_u64(result.files_scanned))
+    obj.push("count", json_u64(result.count))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("readTruncated", json_bool(result.read_truncated))
+    obj.push("truncatedFiles", json_strings(result.truncated_files))
+    obj.push("matches", json_list(matches))
+    obj.finish()
+}
+
+priv fn tool_defs_file_json(result: ToolDefsFileResult) -> std.json.Value {
+    let tools: Vec<std.json.Value> = Vec.new()
+    for t in result.tools {
+        let row = std.json.object()
+        row.push("name", json_str(t.name))
+        row.push("descriptionChars", json_u64(t.description_chars))
+        row.push("hasParameters", json_bool(t.has_parameters))
+        tools.push(row.finish())
+    }
+    let obj = std.json.object()
+    obj.push("path", json_str(result.path))
+    obj.push("vendor", json_str(result.vendor))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("count", json_u64(result.count))
+    obj.push("tools", json_list(tools))
+    obj.push("invokeRefs", json_u64(result.invoke_refs))
+    obj.finish()
+}
+
+priv fn tool_defs_vendor_json(result: ToolDefsVendorResult) -> std.json.Value {
+    let per: Vec<std.json.Value> = Vec.new()
+    for f in result.per_file {
+        let row = std.json.object()
+        row.push("path", json_str(f.path))
+        row.push("count", json_u64(f.count))
+        row.push("names", json_strings(f.names))
+        per.push(row.finish())
+    }
+    let obj = std.json.object()
+    obj.push("vendor", json_str(result.vendor))
+    obj.push("filesScanned", json_u64(result.files_scanned))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("truncatedFiles", json_strings(result.truncated_files))
+    obj.push("filesWithTools", json_u64(result.files_with_tools))
+    obj.push("uniqueToolCount", json_u64(result.unique_tool_count))
+    obj.push("uniqueToolNames", json_strings(result.unique_tool_names))
+    obj.push("perFile", json_list(per))
+    obj.finish()
+}
+
+priv fn compare_json(result: CompareResult) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("a", json_str(result.a))
+    obj.push("b", json_str(result.b))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("truncatedFiles", json_strings(result.truncated_files))
+    obj.push("lineSimilarity", json_f64(result.compare.line_similarity))
+    obj.push("charDelta", json_i64(result.compare.char_delta))
+    obj.push("wordDelta", json_i64(result.compare.word_delta))
+    obj.push("linesA", json_u64(result.compare.lines_a))
+    obj.push("linesB", json_u64(result.compare.lines_b))
+    obj.push("addedLines", json_u64(result.compare.added_lines))
+    obj.push("removedLines", json_u64(result.compare.removed_lines))
+    obj.push("added", json_strings(result.compare.added))
+    obj.push("removed", json_strings(result.compare.removed))
+    obj.finish()
+}
+
+priv fn pair_json(pair: SimilarityPair) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("a", json_str(pair.a))
+    obj.push("b", json_str(pair.b))
+    obj.push("score", json_f64(pair.score))
+    obj.finish()
+}
+
+priv fn similarity_json(result: SimilarityResult) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("paths", json_strings(result.paths))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("truncatedFiles", json_strings(result.truncated_files))
+    obj.push("n", json_u64(result.similarity.n))
+    obj.push("nDistinct", json_u64(result.similarity.n_distinct))
+    obj.push("meanLineJaccard", json_f64(result.similarity.mean_line_jaccard))
+    if result.similarity.max_pair is .Some(pair) { obj.push("maxPair", pair_json(pair)) } else { obj.push("maxPair", .Null) }
+    if result.similarity.min_pair is .Some(pair) { obj.push("minPair", pair_json(pair)) } else { obj.push("minPair", .Null) }
+    obj.finish()
+}
+
+priv fn secrets_json(result: SecretsResult) -> std.json.Value {
+    let findings: Vec<std.json.Value> = Vec.new()
+    for f in result.findings {
+        let row = std.json.object()
+        row.push("path", json_str(f.path))
+        row.push("vendor", json_str(f.vendor))
+        row.push("type", json_str(f.r#type))
+        row.push("sample", json_str(f.sample))
+        findings.push(row.finish())
+    }
+    let obj = std.json.object()
+    obj.push("filesScanned", json_u64(result.files_scanned))
+    obj.push("countsByType", json_map_u64(result.counts_by_type))
+    obj.push("count", json_u64(result.count))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("readTruncated", json_bool(result.read_truncated))
+    obj.push("truncatedFiles", json_strings(result.truncated_files))
+    obj.push("findings", json_list(findings))
+    obj.finish()
+}
+
+priv fn verification_json(v: ManifestVerification) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", json_bool(v.ok))
+    obj.push("hashMatches", json_bool(v.hash_matches))
+    obj.push("added", json_strings(v.added))
+    obj.push("removed", json_strings(v.removed))
+    obj.push("changed", json_strings(v.changed))
+    obj.push("unchangedCount", json_u64(v.unchanged_count))
+    obj.push("priorManifestHash", json_opt_str(v.prior_manifest_hash))
+    obj.push("currentManifestHash", json_str(v.current_manifest_hash))
+    obj.finish()
+}
+
+priv fn manifest_files_json(files: Vec<ManifestFileEntry>) -> std.json.Value {
+    let rows: Vec<std.json.Value> = Vec.new()
+    for f in files {
+        let row = std.json.object()
+        row.push("path", json_str(f.path))
+        row.push("vendor", json_str(f.vendor))
+        row.push("sha256", json_str(f.sha256))
+        row.push("bytes", json_u64(f.bytes))
+        row.push("lines", json_u64(f.lines))
+        rows.push(row.finish())
+    }
+    json_list(rows)
+}
+
+priv fn manifest_json(result: ManifestResult) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", json_bool(result.ok))
+    obj.push("manifestHash", json_str(result.manifest_hash))
+    obj.push("fileCount", json_u64(result.file_count))
+    obj.push("totalBytes", json_u64(result.total_bytes))
+    obj.push("byVendor", json_map_u64(result.by_vendor))
+    if result.files is .Some(files) { obj.push("files", manifest_files_json(files)) }
+    if result.verification is .Some(v) { obj.push("verification", verification_json(v)) }
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("truncatedFiles", json_strings(result.truncated_files))
+    if result.error is .Some(err) { obj.push("error", problem_json(err)) }
+    obj.finish()
+}
+
+priv fn gate_json(result: GateResult) -> std.json.Value {
+    let checks = std.json.object()
+    if result.checks.manifest is .Some(v) { checks.push("manifest", verification_json(v)) }
+    if result.checks.vendors_required is .Some(required) {
+        let vendors = std.json.object()
+        vendors.push("required", json_strings(required))
+        vendors.push("missing", json_strings(result.checks.vendors_missing ?? Vec.new()))
+        checks.push("vendors", vendors.finish())
+    }
+    if result.checks.empty_files is .Some(empty) {
+        let nonempty = std.json.object()
+        nonempty.push("fileCount", json_u64(result.file_count))
+        nonempty.push("empty", json_strings(empty))
+        checks.push("nonEmpty", nonempty.finish())
+    }
+    if result.checks.truncated_files is .Some(files) {
+        let trunc = std.json.object()
+        trunc.push("truncated", json_bool(true))
+        trunc.push("files", json_strings(files))
+        checks.push("truncated", trunc.finish())
+    }
+    let obj = std.json.object()
+    obj.push("ok", json_bool(result.ok))
+    obj.push("fileCount", json_u64(result.file_count))
+    obj.push("checks", checks.finish())
+    obj.push("problems", json_strings(result.problems))
+    if result.error is .Some(err) { obj.push("error", problem_json(err)) }
+    obj.finish()
+}
+
+priv fn export_json(result: ExportResult) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", json_bool(result.ok))
+    obj.push("path", json_str(result.path))
+    obj.push("bytes", json_u64(result.bytes))
+    obj.push("fileCount", json_u64(result.file_count))
+    obj.push("manifestHash", json_str(result.manifest_hash))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("truncatedFiles", json_strings(result.truncated_files))
+    if result.error is .Some(err) { obj.push("error", problem_json(err)) }
+    obj.finish()
+}
+
+priv fn grep_json(result: GrepResult) -> std.json.Value {
+    let matches: Vec<std.json.Value> = Vec.new()
+    for m in result.matches {
+        let row = std.json.object()
+        row.push("path", json_str(m.path))
+        row.push("line", json_u64(m.line))
+        row.push("text", json_str(m.text))
+        matches.push(row.finish())
+    }
+    let obj = std.json.object()
+    obj.push("pattern", json_str(result.pattern))
+    obj.push("count", json_u64(result.count))
+    obj.push("truncated", json_bool(result.truncated))
+    obj.push("matches", json_list(matches))
+    obj.finish()
+}
+
+/// Dispatch a validated tool call onto the FS, process, or corpus seam.
+pub fn execute_tool(name: str, args: std.json.Value, host: ToolHost) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if name == "fs_read" {
+        let path = arg_str(args, "path") ?? fail invalid_args("path is required")
+        return file_read_json(host.ws.read(path, arg_u64(args, "startLine"), arg_u64(args, "endLine"))?)
+    }
+    if name == "fs_write" {
+        let path = arg_str(args, "path") ?? fail invalid_args("path is required")
+        let content = arg_str(args, "content") ?? fail invalid_args("content is required")
+        let written = host.ws.write(path, content)?
+        let obj = std.json.object()
+        obj.push("path", json_str(written.path))
+        obj.push("bytes", json_u64(written.bytes))
+        return obj.finish()
+    }
+    if name == "fs_edit" {
+        let path = arg_str(args, "path") ?? fail invalid_args("path is required")
+        let old_text = arg_str(args, "oldText") ?? fail invalid_args("oldText is required")
+        let new_text = arg_str(args, "newText") ?? fail invalid_args("newText is required")
+        let edited = host.ws.edit(path, old_text, new_text, arg_bool(args, "replaceAll") ?? false)?
+        let obj = std.json.object()
+        obj.push("path", json_str(edited.path))
+        obj.push("replacements", json_u64(edited.replacements))
+        obj.push("bytes", json_u64(edited.bytes))
+        return obj.finish()
+    }
+    if name == "fs_glob" {
+        let pattern = arg_str(args, "pattern") ?? fail invalid_args("pattern is required")
+        let matches = host.ws.glob(pattern)?
+        let obj = std.json.object()
+        obj.push("pattern", json_str(pattern))
+        obj.push("count", json_u64(matches.len()))
+        obj.push("matches", json_strings(matches))
+        return obj.finish()
+    }
+    if name == "fs_grep" {
+        let pattern = arg_str(args, "pattern") ?? fail invalid_args("pattern is required")
+        let options = GrepOptions {
+            glob: arg_str(args, "glob"),
+            regex: arg_bool(args, "regex") ?? false,
+            case_sensitive: arg_bool(args, "caseSensitive") ?? true,
+            max_matches: arg_u64(args, "maxMatches") ?? 100u64,
+        }
+        return grep_json(host.ws.grep(pattern, options)?)
+    }
+    if name == "process_exec" {
+        let argv = arg_strings(args, "argv") ?? fail process_error("PROCESS_INVALID_ARGV", "argv must be a non-empty array of strings")
+        let request = ProcessRequest {
+            argv,
+            cwd: arg_str(args, "cwd") ?? ".",
+            timeout_ms: arg_u64(args, "timeoutMs"),
+        }
+        return process_result_json(host.process.exec(request)?)
+    }
+    if name == "cl_vendors" { return vendors_json(cl_vendors(host.ws)?) }
+    if name == "cl_list" {
+        return list_json(cl_list(host.ws, arg_str(args, "vendor"), arg_str(args, "ext"), arg_str(args, "query"), arg_u64(args, "limit") ?? 100u64, arg_u64(args, "offset") ?? 0u64)?)
+    }
+    if name == "cl_show" {
+        let path = arg_str(args, "path") ?? fail invalid_args("path is required")
+        return show_json(cl_show(host.ws, path, arg_u64(args, "startLine"), arg_u64(args, "endLine"))?)
+    }
+    if name == "cl_search" {
+        let pattern = arg_str(args, "pattern") ?? fail invalid_args("pattern is required")
+        let options = SearchOptions {
+            vendor: arg_str(args, "vendor"),
+            regex: arg_bool(args, "regex") ?? false,
+            case_sensitive: arg_bool(args, "caseSensitive") ?? true,
+            max_matches: arg_u64(args, "maxMatches") ?? 100u64,
+        }
+        return search_json(cl_search(host.ws, pattern, options)?)
+    }
+    if name == "cl_analyze" {
+        let path = arg_str(args, "path") ?? fail invalid_args("path is required")
+        return analyze_json(cl_analyze(host.ws, path)?)
+    }
+    if name == "cl_tool_defs" {
+        let max_tools = arg_u64(args, "maxTools") ?? 100u64
+        if arg_str(args, "path") is .Some(path) {
+            return tool_defs_file_json(cl_tool_defs_path(host.ws, path, max_tools)?)
+        }
+        if arg_str(args, "vendor") is .Some(vendor) {
+            return tool_defs_vendor_json(cl_tool_defs_vendor(host.ws, vendor, max_tools)?)
+        }
+        fail invalid_args("cl_tool_defs needs either path or vendor")
+    }
+    if name == "cl_compare" {
+        let a = arg_str(args, "a") ?? fail invalid_args("a is required")
+        let b = arg_str(args, "b") ?? fail invalid_args("b is required")
+        return compare_json(cl_compare(host.ws, a, b)?)
+    }
+    if name == "cl_similarity" {
+        let paths = arg_strings(args, "paths") ?? fail invalid_args("paths is required")
+        return similarity_json(cl_similarity(host.ws, paths)?)
+    }
+    if name == "cl_secrets" {
+        return secrets_json(cl_secrets(host.ws, arg_str(args, "vendor"), arg_u64(args, "maxFindings") ?? 100u64)?)
+    }
+    if name == "cl_manifest" {
+        return manifest_json(cl_manifest(host.ws, arg_str(args, "against"), arg_bool(args, "includeFiles") ?? true)?)
+    }
+    if name == "cl_gate" {
+        return gate_json(cl_gate(host.ws, arg_str(args, "manifest"), arg_strings(args, "vendors"), arg_bool(args, "allowEmpty") ?? false)?)
+    }
+    if name == "cl_export" {
+        let path = arg_str(args, "path") ?? fail invalid_args("path is required")
+        return export_json(cl_export(host.ws, path)?)
+    }
+    fail not_found("unknown tool: ${name}")
+}

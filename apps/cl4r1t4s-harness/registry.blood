@@ -1,0 +1,361 @@
+namespace clh
+
+@derive(Copy, Eq)
+pub enum ToolTier {
+    Readonly,
+    Write,
+    Process,
+}
+
+/// One registered tool: name, schema, permission tier, and optional path scope.
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    pub parameters: std.json.Value
+    pub tier: ToolTier
+    pub mutates: bool
+}
+
+pub struct SchemaError {
+    pub path: str
+    pub message: str
+}
+
+pub struct SchemaCheck {
+    pub ok: bool
+    pub errors: Vec<SchemaError>
+    pub code: Option<str>
+}
+
+pub struct ToolOutcome {
+    pub ok: bool
+    pub is_error: bool
+    pub result: std.json.Value
+}
+
+pub struct ToolRegistry {
+    pub tools: Vec<ToolDef>
+}
+
+pub fn ToolTier.name(tier: ToolTier) -> str {
+    match tier {
+        .Readonly => "readonly",
+        .Write => "write",
+        .Process => "process",
+    }
+}
+
+priv fn push_schema_error(mut errors: Vec<SchemaError>, path: str, message: str) {
+    errors.push(SchemaError { path: path.clone(), message: message.clone() })
+}
+
+priv fn schema_type(schema: std.json.Value) -> str {
+    json_field_str(schema, "type") ?? ""
+}
+
+priv fn schema_required(schema: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match schema {
+        .Object { .. } => {
+            if json_field(schema, "required") is .Some(req) {
+                match req {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            if items.get(i).as_str() is .Some(name) { out.push(name) }
+                        }
+                    },
+                    .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    out
+}
+
+priv fn object_keys(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    out
+}
+
+priv fn enum_contains(schema: std.json.Value, value: std.json.Value) -> bool {
+    if json_field(schema, "enum") is .None { return true }
+    let listed = json_field(schema, "enum") ?? return true
+    match listed {
+        .List { items } => {
+            for i in 0..items.len() {
+                if std.json.encode(items.get(i)) == std.json.encode(value) { return true }
+            }
+            false
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => true,
+    }
+}
+
+priv fn walk_schema(schema: std.json.Value, value: std.json.Value, path: str, mut errors: Vec<SchemaError>) {
+    let kind = schema_type(schema)
+    if kind == "object" {
+        match value {
+            .Object { .. } => {},
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                push_schema_error(mut errors, path, "expected object")
+                return
+            },
+        }
+        for req in schema_required(schema) {
+            if json_field(value, req) is .None {
+                push_schema_error(mut errors, "${path}.${req}", "is required")
+            }
+        }
+        let props = json_field(schema, "properties") ?? .Null
+        let additional = json_field_bool(schema, "additionalProperties") ?? true
+        for key in object_keys(value) {
+            if json_field(props, key) is .Some(sub) {
+                let child = json_field(value, key) ?? .Null
+                walk_schema(sub, child, "${path}.${key}", mut errors)
+            } else if !additional {
+                push_schema_error(mut errors, "${path}.${key}", "is not allowed")
+            }
+        }
+    } else if kind == "array" {
+        match value {
+            .List { items } => {
+                if json_field_u64(schema, "minItems") is .Some(min) && items.len() < min {
+                    push_schema_error(mut errors, path, "must have at least ${min} items")
+                }
+                if json_field_u64(schema, "maxItems") is .Some(max) && items.len() > max {
+                    push_schema_error(mut errors, path, "must have at most ${max} items")
+                }
+                if json_field(schema, "items") is .Some(item_schema) {
+                    for i in 0..items.len() {
+                        walk_schema(item_schema, items.get(i), "${path}[${i}]", mut errors)
+                    }
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                push_schema_error(mut errors, path, "expected array")
+                return
+            },
+        }
+    } else if kind == "string" {
+        if value.as_str() is .Some(text) {
+            if json_field_u64(schema, "minLength") is .Some(min) && text.len() < min {
+                push_schema_error(mut errors, path, "must be at least ${min} chars")
+            }
+            if json_field_u64(schema, "maxLength") is .Some(max) && text.len() > max {
+                push_schema_error(mut errors, path, "must be at most ${max} chars")
+            }
+        } else {
+            push_schema_error(mut errors, path, "expected string")
+            return
+        }
+    } else if kind == "number" || kind == "integer" {
+        if value.as_f64() is .Some(num) {
+            if kind == "integer" && value.as_i64() is .None && value.as_u64() is .None {
+                push_schema_error(mut errors, path, "expected integer")
+            }
+            if json_field(schema, "minimum") is .Some(min_v) && min_v.as_f64() is .Some(min) && num < min {
+                push_schema_error(mut errors, path, "must be >= ${min}")
+            }
+            if json_field(schema, "maximum") is .Some(max_v) && max_v.as_f64() is .Some(max) && num > max {
+                push_schema_error(mut errors, path, "must be <= ${max}")
+            }
+        } else {
+            push_schema_error(mut errors, path, "expected number")
+            return
+        }
+    } else if kind == "boolean" {
+        if value.as_bool() is .None { push_schema_error(mut errors, path, "expected boolean") }
+    }
+    if !enum_contains(schema, value) {
+        push_schema_error(mut errors, path, "must be one of the allowed values")
+    }
+}
+
+/// Validate `value` against a JSON-schema subset used by tool parameters.
+pub fn validate_schema(schema: std.json.Value, value: std.json.Value) -> SchemaCheck {
+    let errors: Vec<SchemaError> = Vec.new()
+    walk_schema(schema, value, "$", mut errors)
+    SchemaCheck { ok: errors.len() == 0, errors, code: .None }
+}
+
+priv fn sort_defs(tools: Vec<ToolDef>) -> Vec<ToolDef> {
+    let out: Vec<ToolDef> = Vec.new()
+    for tool in tools {
+        let item = ToolDef {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+            tier: tool.tier,
+            mutates: tool.mutates,
+        }
+        let at = out.len()
+        for i in 0..out.len() {
+            if item.name < out[i].name {
+                at = i
+                break
+            }
+        }
+        if at == out.len() {
+            out.push(item)
+        } else {
+            let tail = out.slice(at, out.len())
+            out.truncate(at)
+            out.push(item)
+            for rest in tail { out.push(rest.clone()) }
+        }
+    }
+    out
+}
+
+pub fn ToolRegistry.new(tools: Vec<ToolDef>) -> ToolRegistry fails { Error } {
+    let seen = Set.new<str>()
+    let copy: Vec<ToolDef> = Vec.new()
+    for tool in tools {
+        if !seen.insert(tool.name.clone()) { fail invalid_args("duplicate tool ${tool.name}") }
+        copy.push(ToolDef {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+            tier: tool.tier,
+            mutates: tool.mutates,
+        })
+    }
+    ToolRegistry { tools: sort_defs(copy) }
+}
+
+pub fn ToolRegistry.names(reg: ToolRegistry) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    for tool in reg.tools { names.push(tool.name.clone()) }
+    names
+}
+
+pub fn ToolRegistry.get(reg: ToolRegistry, name: str) -> Option<ToolDef> {
+    for tool in reg.tools {
+        if tool.name == name {
+            return .Some(ToolDef {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+                tier: tool.tier,
+                mutates: tool.mutates,
+            })
+        }
+    }
+    .None
+}
+
+/// Deterministic `{name, description, parameters}` list, sorted by name.
+pub fn ToolRegistry.definitions(reg: ToolRegistry) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for tool in reg.tools {
+        let obj = std.json.object()
+        obj.push("name", json_str(tool.name))
+        obj.push("description", json_str(tool.description))
+        obj.push("parameters", tool.parameters)
+        items.push(obj.finish())
+    }
+    json_list(items)
+}
+
+pub fn ToolRegistry.validate_args(reg: ToolRegistry, name: str, args: std.json.Value) -> SchemaCheck {
+    if reg.get(name) is .None {
+        let errors: Vec<SchemaError> = Vec.new()
+        errors.push(SchemaError { path: "$", message: "unknown tool ${name}" })
+        return SchemaCheck { ok: false, errors, code: .Some("TOOL_NOT_FOUND") }
+    }
+    let tool = reg.get(name) ?? return SchemaCheck { ok: false, errors: Vec.new(), code: .Some("TOOL_NOT_FOUND") }
+    let check = validate_schema(tool.parameters, args)
+    SchemaCheck {
+        ok: check.ok,
+        errors: check.errors,
+        code: if check.ok { .None } else { .Some("TOOL_SCHEMA_INVALID") },
+    }
+}
+
+priv fn error_result(code: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("code", json_str(code))
+    err.push("message", json_str(message))
+    let obj = std.json.object()
+    obj.push("ok", json_bool(false))
+    obj.push("error", err.finish())
+    obj.finish()
+}
+
+priv fn mark_failed(move result: std.json.Value) -> ToolOutcome {
+    let timed_out = json_field_bool(result, "timedOut") ?? false
+    let aborted = json_field_bool(result, "aborted") ?? false
+    let exit_code = json_field_u64(result, "exitCode")
+    let marked = json_field_bool(result, "ok") ?? true
+    let nonzero = exit_code is .Some(code) && code != 0
+    if !(timed_out || aborted || nonzero || !marked) {
+        return ToolOutcome { ok: true, is_error: false, result }
+    }
+    let code = if timed_out {
+        "PROCESS_TIMEOUT"
+    } else if aborted {
+        "TOOL_ABORTED"
+    } else if nonzero {
+        "PROCESS_EXIT_NONZERO"
+    } else if json_field(result, "error") is .Some(err) {
+        json_field_str(err, "code") ?? "TOOL_EXECUTION_FAILED"
+    } else {
+        "TOOL_EXECUTION_FAILED"
+    }
+    let message = if timed_out {
+        "process timed out"
+    } else if aborted {
+        "process aborted"
+    } else if nonzero {
+        "process exited with code ${exit_code ?? 0}"
+    } else if json_field(result, "error") is .Some(err) {
+        json_field_str(err, "message") ?? "tool reported failure"
+    } else {
+        "tool reported failure"
+    }
+    let obj = std.json.object()
+    match result {
+        .Object { keys, values } => {
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                if keys.get(i) == "ok" || keys.get(i) == "error" { continue }
+                obj.push(keys.get(i), values.get(i))
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    obj.push("ok", json_bool(false))
+    if json_field(result, "error") is .Some(existing) {
+        obj.push("error", existing)
+    } else {
+        let err = std.json.object()
+        err.push("code", json_str(code))
+        err.push("message", json_str(message))
+        obj.push("error", err.finish())
+    }
+    ToolOutcome { ok: false, is_error: true, result: obj.finish() }
+}
+
+/// Validate args, execute the named tool, and mark timeout/nonzero/ok:false as errors.
+pub fn ToolRegistry.execute(reg: ToolRegistry, name: str, args: std.json.Value, host: ToolHost) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } {
+    if reg.get(name) is .None {
+        return ToolOutcome { ok: false, is_error: true, result: error_result("TOOL_NOT_FOUND", "unknown tool: ${name}") }
+    }
+    let check = reg.validate_args(name, args)
+    if !check.ok {
+        let first = if check.errors.len() > 0 { check.errors[0].message.clone() } else { "invalid arguments" }
+        return ToolOutcome { ok: false, is_error: true, result: error_result("TOOL_SCHEMA_INVALID", first) }
+    }
+    let ran = try { execute_tool(name, args, host)? } catch {
+        Error { code, message, .. } => {
+            return ToolOutcome { ok: false, is_error: true, result: error_result(code, message) }
+        },
+    }
+    mark_failed(ran)
+}

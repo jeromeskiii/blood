@@ -1,5 +1,5 @@
 /// `clh`: confined coding-agent harness for the CL4R1T4S prompt-transparency corpus.
-/// Corpus analysis, confined workspace FS, `cl_*` tools, and session JSONL; CLI/runtime layers follow.
+/// Corpus analysis, confined workspace FS, tool registry, permissions, and session JSONL; CLI/runtime layers follow.
 Package {
     name: "clh"
     src: "."

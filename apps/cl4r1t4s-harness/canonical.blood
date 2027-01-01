@@ -18,6 +18,46 @@ pub fn json_u64(value: u64) -> std.json.Value {
     std.json.Value.from_u64(value)
 }
 
+pub fn json_i64(value: i64) -> std.json.Value {
+    std.json.Value.from_i64(value)
+}
+
+pub fn json_f64(value: f64) -> std.json.Value {
+    std.json.Value.from_f64(value)
+}
+
+pub fn json_null() -> std.json.Value {
+    .Null
+}
+
+pub fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items { buf.push(item.clone()) }
+    .List { items: buf }
+}
+
+pub fn json_strings(items: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = Vec.new()
+    for item in items { values.push(json_str(item)) }
+    json_list(values)
+}
+
+pub fn json_map_u64(src: Map<str, u64>) -> std.json.Value {
+    let obj = std.json.object()
+    for key in src.keys_view() {
+        obj.push(key, json_u64(src.lookup(key) ?? 0u64))
+    }
+    obj.finish()
+}
+
+pub fn json_opt_str(value: Option<str>) -> std.json.Value {
+    if value is .Some(text) { json_str(text) } else { .Null }
+}
+
+pub fn json_opt_u64(value: Option<u64>) -> std.json.Value {
+    if value is .Some(n) { json_u64(n) } else { .Null }
+}
+
 pub fn clone_json(value: std.json.Value) -> std.json.Value fails { std.json.Bad } {
     std.json.decode<std.json.Value>(std.json.encode(value))?
 }

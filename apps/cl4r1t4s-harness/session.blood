@@ -138,6 +138,15 @@ pub fn SessionLog.append(mut log: SessionLog, event_type: str, data: std.json.Va
     value
 }
 
+/// Events whose `type` equals `event_type`, in log order.
+pub fn SessionLog.find(log: SessionLog, event_type: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for event in log.events {
+        if (json_field_str(event, "type") ?? "") == event_type { out.push(event.clone()) }
+    }
+    out
+}
+
 pub fn SessionLog.last_of_type(log: SessionLog, event_type: str) -> Option<std.json.Value> {
     loop (i: u64 = log.events.len()) {
         if i == 0 { break .None }

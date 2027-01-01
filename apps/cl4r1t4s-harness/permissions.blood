@@ -1,0 +1,323 @@
+namespace clh
+
+@derive(Copy, Eq)
+pub enum PromptChoice {
+    Deny,
+    Allow,
+    AllowOnce,
+    AllowTool,
+    AllowPath,
+}
+
+/// Scripted approval prompt. A `fail_message` makes the next check throw and deny.
+pub struct PromptScript {
+    pub choices: Vec<PromptChoice>
+    pub fail_message: Option<str> = .None
+    pub calls: u64 = 0u64
+}
+
+pub struct PermissionDecision {
+    pub allowed: bool
+    pub decision: str
+    pub reason: str
+    pub error_code: Option<str>
+    pub error_message: Option<str>
+}
+
+pub struct PermissionPolicy {
+    pub allowlist: Vec<str>
+    pub path_env: str = "/usr/bin:/bin"
+}
+
+pub struct PermissionRequest {
+    pub tool: str
+    pub tier: ToolTier
+    pub args: std.json.Value
+    pub tool_call_id: str = "call"
+    pub args_hash: Option<str> = .None
+}
+
+pub fn PromptScript.new(choices: Vec<PromptChoice>) -> PromptScript {
+    let copy: Vec<PromptChoice> = Vec.new()
+    for c in choices { copy.push(c) }
+    PromptScript { choices: copy }
+}
+
+pub fn PromptScript.failing(message: str) -> PromptScript {
+    PromptScript { choices: Vec.new(), fail_message: .Some(message.clone()) }
+}
+
+priv fn PromptScript.next(mut script: PromptScript) -> PromptChoice fails { Error } {
+    script.calls += 1
+    if script.fail_message is .Some(message) { fail io_error(message) }
+    if script.choices.len() == 0 { return .Deny }
+    let idx = script.calls - 1
+    if idx < script.choices.len() { return script.choices[idx] }
+    .Deny
+}
+
+priv fn norm_path(path: str) -> str {
+    let replaced = path.replace("\\", "/")
+    let stripped = if replaced.starts_with("./") { replaced[2..].clone() } else { replaced }
+    let parts: Vec<str> = Vec.new()
+    for part in stripped.split("/") {
+        if part.is_empty() { continue }
+        parts.push(part.clone())
+    }
+    if parts.len() == 0 { return "" }
+    std.text.join(parts, "/")
+}
+
+priv struct GrantState {
+    priv tool_grants: Set<str>
+    priv path_tools: Vec<str>
+    priv path_values: Vec<str>
+    priv approval_keys: Vec<str>
+}
+
+priv fn event_data(event: std.json.Value) -> std.json.Value {
+    json_field(event, "data") ?? .Null
+}
+
+priv fn collect_grants(log: SessionLog) -> GrantState {
+    let tool_grants = Set.new<str>()
+    let path_tools: Vec<str> = Vec.new()
+    let path_values: Vec<str> = Vec.new()
+    let approval_keys: Vec<str> = Vec.new()
+    for event in log.events {
+        let kind = json_field_str(event, "type") ?? ""
+        let data = event_data(event)
+        if kind == "permission/grant" && (json_field_str(data, "decision") ?? "") == "allow" {
+            let grant_kind = json_field_str(data, "kind") ?? ""
+            if grant_kind == "tool" {
+                if json_field_str(data, "tool") is .Some(tool) { tool_grants.insert(tool) }
+            }
+            if grant_kind == "path" {
+                path_tools.push(json_field_str(data, "tool") ?? "")
+                path_values.push(norm_path(json_field_str(data, "path") ?? ""))
+            }
+        }
+        if kind == "permission/approval" && (json_field_str(data, "decision") ?? "") == "allow" {
+            let call_id = json_field_str(data, "toolCallId") ?? ""
+            let hash = json_field_str(data, "argsHash") ?? ""
+            approval_keys.push("${call_id}:${hash}")
+        }
+    }
+    GrantState { tool_grants, path_tools, path_values, approval_keys }
+}
+
+priv fn path_allowed(grants: GrantState, tool: str, path: str) -> bool {
+    let p = norm_path(path)
+    for i in 0..grants.path_values.len() {
+        let grant_tool = grants.path_tools[i]
+        if !grant_tool.is_empty() && grant_tool != tool { continue }
+        let grant_path = grants.path_values[i]
+        if grant_path == p { return true }
+        if grant_path == "" || grant_path == "." { return true }
+        if p.starts_with("${grant_path}/") { return true }
+    }
+    false
+}
+
+priv fn argv_of(args: std.json.Value) -> Option<Vec<str>> {
+    if json_field(args, "argv") is .None { return .None }
+    let listed = json_field(args, "argv") ?? return .None
+    match listed {
+        .List { items } => {
+            let out: Vec<str> = Vec.new()
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(text) { out.push(text) } else { return .None }
+            }
+            .Some(out)
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn decide(mut log: SessionLog, tool: str, tier: str, tool_call_id: str, args_hash: str, decision: str, reason: str, extra: std.json.Value, now: str) -> PermissionDecision needs { std.sys.Fs } fails { Error } {
+    let data = std.json.object()
+    data.push("tool", json_str(tool))
+    data.push("tier", json_str(tier))
+    data.push("toolCallId", json_str(tool_call_id))
+    data.push("argsHash", json_str(args_hash))
+    data.push("decision", json_str(decision))
+    data.push("reason", json_str(reason))
+    match extra {
+        .Object { keys, values } => {
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                data.push(keys.get(i), values.get(i))
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    let _ = log.append("permission/decision", data.finish(), now)?
+    if decision == "allow" {
+        return PermissionDecision { allowed: true, decision: decision.clone(), reason: reason.clone(), error_code: .None, error_message: .None }
+    }
+    let code = if json_field(extra, "error") is .Some(err) { json_field_str(err, "code") ?? "PERMISSION_DENIED" } else { "PERMISSION_DENIED" }
+    let message = if json_field(extra, "error") is .Some(err) {
+        json_field_str(err, "message") ?? "permission denied for ${tool} (${reason})"
+    } else {
+        "permission denied for ${tool} (${reason})"
+    }
+    PermissionDecision { allowed: false, decision: decision.clone(), reason: reason.clone(), error_code: .Some(code), error_message: .Some(message) }
+}
+
+priv fn extra_path(path: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("path", json_str(path))
+    obj.finish()
+}
+
+priv fn extra_error(path: Option<str>, argv: Option<Vec<str>>, code: str, message: str) -> std.json.Value {
+    let obj = std.json.object()
+    if path is .Some(p) { obj.push("path", json_str(p)) }
+    if argv is .Some(list) { obj.push("argv", json_strings(list)) }
+    let err = std.json.object()
+    err.push("code", json_str(code))
+    err.push("message", json_str(message))
+    obj.push("error", err.finish())
+    obj.finish()
+}
+
+priv fn extra_argv(argv: Option<Vec<str>>, replay: bool) -> std.json.Value {
+    let obj = std.json.object()
+    if argv is .Some(list) { obj.push("argv", json_strings(list)) }
+    if replay { obj.push("replay", json_bool(true)) }
+    obj.finish()
+}
+
+/// Evaluate one tool call. Failure default is deny; the decision is always logged.
+pub fn PermissionPolicy.evaluate(policy: PermissionPolicy, mut log: SessionLog, request: PermissionRequest, mut prompt: PromptScript, now: str) -> PermissionDecision needs { std.sys.Fs } {
+    let hash = request.args_hash ?? hash_value(request.args)
+    let tier_name = request.tier.name()
+    let outcome = try {
+        evaluate_inner(policy, mut log, request, mut prompt, hash, now)?
+    } catch {
+        Error { message, .. } => {
+            let err_data = std.json.object()
+            err_data.push("tool", json_str(request.tool))
+            err_data.push("tier", json_str(tier_name))
+            err_data.push("toolCallId", json_str(request.tool_call_id))
+            err_data.push("message", json_str(message))
+            let _ = try { log.append("permission/error", err_data.finish(), now)? } catch { Error { .. } => .Null }
+            let data = std.json.object()
+            data.push("tool", json_str(request.tool))
+            data.push("tier", json_str(tier_name))
+            data.push("toolCallId", json_str(request.tool_call_id))
+            data.push("argsHash", json_str(hash))
+            data.push("decision", json_str("deny"))
+            data.push("reason", json_str("check_failed"))
+            let _ = try { log.append("permission/decision", data.finish(), now)? } catch { Error { .. } => .Null }
+            PermissionDecision {
+                allowed: false,
+                decision: "deny",
+                reason: "check_failed",
+                error_code: .Some("PERMISSION_CHECK_FAILED"),
+                error_message: .Some("permission check failed for ${request.tool} (deny by default): ${message}"),
+            }
+        },
+    }
+    outcome
+}
+
+priv fn evaluate_inner(policy: PermissionPolicy, mut log: SessionLog, request: PermissionRequest, mut prompt: PromptScript, hash: str, now: str) -> PermissionDecision needs { std.sys.Fs } fails { Error } {
+    let name = request.tool.clone()
+    let tier_name = request.tier.name()
+    if request.tier is .Readonly {
+        return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "read_only_auto_approve", .Null, now)?
+    }
+    let grants = collect_grants(log)
+    if request.tier is .Write {
+        let path = norm_path(json_field_str(request.args, "path") ?? ".")
+        if grants.tool_grants.contains(name) {
+            return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "session_tool_grant", extra_path(path), now)?
+        }
+        if path_allowed(grants, name, path) {
+            return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "session_path_grant", extra_path(path), now)?
+        }
+        let choice = prompt.next()?
+        if choice is .AllowTool {
+            let grant = std.json.object()
+            grant.push("kind", json_str("tool"))
+            grant.push("tool", json_str(name))
+            grant.push("decision", json_str("allow"))
+            let _ = log.append("permission/grant", grant.finish(), now)?
+            return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "prompt_allow_tool", extra_path(path), now)?
+        }
+        if choice is .AllowPath {
+            let grant = std.json.object()
+            grant.push("kind", json_str("path"))
+            grant.push("path", json_str(path))
+            grant.push("tool", json_str(name))
+            grant.push("decision", json_str("allow"))
+            let _ = log.append("permission/grant", grant.finish(), now)?
+            return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "prompt_allow_path", extra_path(path), now)?
+        }
+        if choice is .AllowOnce || choice is .Allow {
+            let approval = std.json.object()
+            approval.push("toolCallId", json_str(request.tool_call_id))
+            approval.push("tool", json_str(name))
+            approval.push("argsHash", json_str(hash))
+            approval.push("decision", json_str("allow"))
+            approval.push("scope", json_str("call"))
+            let _ = log.append("permission/approval", approval.finish(), now)?
+            return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "prompt_allow_once", extra_path(path), now)?
+        }
+        let approval = std.json.object()
+        approval.push("toolCallId", json_str(request.tool_call_id))
+        approval.push("tool", json_str(name))
+        approval.push("argsHash", json_str(hash))
+        approval.push("decision", json_str("deny"))
+        approval.push("scope", json_str("call"))
+        let _ = log.append("permission/approval", approval.finish(), now)?
+        return decide(mut log, name, tier_name, request.tool_call_id, hash, "deny", "prompt_denied", extra_error(.Some(path.clone()), .None, "PERMISSION_DENIED", "write denied for path \"${path}\""), now)?
+    }
+
+    let argv = argv_of(request.args)
+    if argv is .Some(list) && list.len() > 0 {
+        if !is_command_allowed(list[0], policy.allowlist, policy.path_env) {
+            return decide(
+                mut log,
+                name,
+                tier_name,
+                request.tool_call_id,
+                hash,
+                "deny",
+                "not_in_allowlist",
+                extra_error(.None, .Some(copy_str_list(list)), "PROCESS_NOT_ALLOWED", "command not in per-call allowlist: ${list[0]}"),
+                now,
+            )?
+        }
+    }
+    let recorded_key = "${request.tool_call_id}:${hash}"
+    let recorded = false
+    for key in grants.approval_keys {
+        if key == recorded_key { recorded = true }
+    }
+    if recorded {
+        return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "recorded_approval", extra_argv(argv, true), now)?
+    }
+    let choice = prompt.next()?
+    let allow = choice is .AllowOnce || choice is .Allow || choice is .AllowTool
+    let approval = std.json.object()
+    approval.push("toolCallId", json_str(request.tool_call_id))
+    approval.push("tool", json_str(name))
+    approval.push("argsHash", json_str(hash))
+    approval.push("decision", json_str(if allow { "allow" } else { "deny" }))
+    approval.push("scope", json_str("call"))
+    if argv is .Some(list) { approval.push("argv", json_strings(list)) }
+    let _ = log.append("permission/approval", approval.finish(), now)?
+    if allow {
+        return decide(mut log, name, tier_name, request.tool_call_id, hash, "allow", "prompt_allow_call", extra_argv(argv, false), now)?
+    }
+    let joined = if argv is .Some(list) { std.text.join(list, " ") } else { "" }
+    let msg = if joined.is_empty() { "${tier_name} call denied" } else { "${tier_name} call denied: ${joined}" }
+    decide(mut log, name, tier_name, request.tool_call_id, hash, "deny", "prompt_denied", extra_error(.None, argv, "PERMISSION_DENIED", msg), now)?
+}
+
+priv fn copy_str_list(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for s in items { out.push(s.clone()) }
+    out
+}
