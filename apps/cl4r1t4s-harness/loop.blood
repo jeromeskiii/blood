@@ -1,0 +1,519 @@
+namespace clh
+
+pub struct TurnResult {
+    pub ok: bool
+    pub text: str
+    pub stop_reason: str
+    pub steps: u64
+    pub turn: u64
+    pub error_code: Option<str>
+    pub error_message: Option<str>
+}
+
+pub struct RunOptions {
+    pub text: str
+    pub seal: bool
+    pub aborted: bool
+}
+
+pub fn run_options(text: str) -> RunOptions {
+    RunOptions { text: text.clone(), seal: true, aborted: false }
+}
+
+priv fn copy_workspace(ws: Workspace) -> Workspace {
+    Workspace { root: ws.root.clone(), max_read_bytes: ws.max_read_bytes }
+}
+
+priv fn copy_seam_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+priv fn copy_seam_env(env: Option<Vec<str>>) -> Option<Vec<str>> {
+    if env is .Some(entries) { .Some(copy_seam_strings(entries)) } else { .None }
+}
+
+priv fn copy_local(proc: LocalProcess) -> LocalProcess {
+    LocalProcess {
+        root: proc.root.clone(),
+        allowlist: copy_seam_strings(proc.allowlist),
+        path_env: proc.path_env.clone(),
+        env: copy_seam_env(proc.env),
+        timeout_ms: proc.timeout_ms,
+        max_buffer_bytes: proc.max_buffer_bytes,
+        rtk_bin: if proc.rtk_bin is .Some(bin) { .Some(bin.clone()) } else { .None },
+        rtk_timeout_ms: proc.rtk_timeout_ms,
+    }
+}
+
+priv fn copy_docker(proc: DockerProcess) -> DockerProcess {
+    DockerProcess {
+        root: proc.root.clone(),
+        allowlist: copy_seam_strings(proc.allowlist),
+        path_env: proc.path_env.clone(),
+        env: copy_seam_env(proc.env),
+        image: proc.image.clone(),
+        docker_bin: proc.docker_bin.clone(),
+        network: proc.network.clone(),
+        memory: proc.memory.clone(),
+        pids_limit: proc.pids_limit,
+        timeout_ms: proc.timeout_ms,
+        max_buffer_bytes: proc.max_buffer_bytes,
+    }
+}
+
+priv fn copy_process(proc: ProcessSeam) -> ProcessSeam {
+    match proc {
+        .Local(local) => .Local(copy_local(local)),
+        .Docker(docker) => .Docker(copy_docker(docker)),
+    }
+}
+
+priv fn failed_stop(reason: str) -> bool {
+    reason == "llm_error" || reason == "before_step_error" || reason == "max_steps" || reason == "max_steps_rolled_back" || reason == "length" || reason == "verify_failed_budget"
+}
+
+priv fn next_turn(session: SessionLog) -> u64 {
+    let prior = session.find("turn/begin")
+    if prior.len() == 0 { return 1 }
+    let last = prior[prior.len() - 1]
+    (json_field_u64(json_field(last, "data") ?? .Null, "turn") ?? 0) + 1
+}
+
+priv fn loop_usage_json(usage: LlmUsage) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("inputTokens", json_u64(usage.input_tokens))
+    obj.push("outputTokens", json_u64(usage.output_tokens))
+    obj.push("cacheReadTokens", json_u64(usage.cache_read_tokens))
+    obj.push("cacheWriteTokens", json_u64(usage.cache_write_tokens))
+    obj.finish()
+}
+
+priv fn calls_json(calls: Vec<CollectedCall>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for call in calls {
+        let obj = std.json.object()
+        obj.push("id", json_str(call.id))
+        obj.push("name", json_str(call.name))
+        obj.push("argsRaw", json_str(call.args_raw))
+        items.push(obj.finish())
+    }
+    json_list(items)
+}
+
+priv fn loop_finish_error_json(err: LlmFinishError) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("code", json_str(err.code))
+    obj.push("message", json_str(err.message))
+    obj.push("category", json_str(err.category))
+    obj.push("originalCode", json_str(err.original_code))
+    obj.finish()
+}
+
+priv fn raw_stream_json(events: Vec<LlmEvent>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for ev in events { items.push(event_json(ev)) }
+    json_list(items)
+}
+
+priv fn hit_rate(usage: LlmUsage) -> f64 {
+    let denom = if usage.input_tokens == 0 { 1 } else { usage.input_tokens }
+    if usage.cache_read_tokens == 0 { return 0.0 }
+    let raw = usage.cache_read_tokens.to_f64() / denom.to_f64()
+    let scaled = (raw * 10000.0).round()
+    scaled / 10000.0
+}
+
+priv fn schema_errors_json(errors: Vec<SchemaError>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for err in errors {
+        let obj = std.json.object()
+        obj.push("path", json_str(err.path))
+        obj.push("message", json_str(err.message))
+        items.push(obj.finish())
+    }
+    json_list(items)
+}
+
+priv fn tool_error(code: str, message: str, details: Option<std.json.Value>) -> std.json.Value {
+    let err = std.json.object()
+    err.push("code", json_str(code))
+    err.push("message", json_str(message))
+    if details is .Some(value) { err.push("details", value) }
+    let obj = std.json.object()
+    obj.push("ok", json_bool(false))
+    obj.push("error", err.finish())
+    obj.finish()
+}
+
+priv fn parse_args(raw: str) -> Option<std.json.Value> {
+    if raw.trim().is_empty() {
+        return .Some(std.json.object().finish())
+    }
+    try { .Some(std.json.decode<std.json.Value>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn parse_args_error(raw: str) -> str {
+    try {
+        let _ = std.json.decode<std.json.Value>(raw)?
+        "invalid JSON"
+    } catch {
+        std.json.Bad { .. } => "invalid JSON",
+    }
+}
+
+priv fn append_stop(mut rt: Runtime, turn: u64, step: u64, decision: StopDecision) -> () needs { std.sys.Fs } fails { Error } {
+    let data = std.json.object()
+    data.push("turn", json_u64(turn))
+    data.push("step", json_u64(step))
+    data.push("stop", json_bool(decision.stop))
+    data.push("reason", json_str(decision.reason))
+    let _ = rt.session.append("stop/decision", data.finish(), rt.now)?
+}
+
+priv fn audit_side_effect(mut rt: Runtime, name: str, args: std.json.Value, result: std.json.Value, ok: bool) -> () needs { std.sys.Fs } fails { Error } {
+    if name == "fs_write" && ok {
+        let path = json_field_str(result, "path") ?? json_field_str(args, "path") ?? ""
+        let content = json_field_str(args, "content") ?? ""
+        let data = std.json.object()
+        data.push("path", json_str(path))
+        data.push("bytes", json_u64(json_field_u64(result, "bytes") ?? std.bytes.of_str(content).len()))
+        data.push("sha256", json_str(sha256_hex(content)))
+        let _ = rt.session.append("fs/write", data.finish(), rt.now)?
+    }
+    if name == "fs_edit" && ok {
+        let path = json_field_str(result, "path") ?? json_field_str(args, "path") ?? ""
+        let body = rt.fs.read(path)?.content
+        let data = std.json.object()
+        data.push("path", json_str(path))
+        data.push("bytes", json_u64(json_field_u64(result, "bytes") ?? std.bytes.of_str(body).len()))
+        data.push("sha256", json_str(sha256_hex(body)))
+        data.push("edit", json_bool(true))
+        data.push("replacements", json_u64(json_field_u64(result, "replacements") ?? 0))
+        let _ = rt.session.append("fs/write", data.finish(), rt.now)?
+    }
+    if name == "process_exec" && json_field(result, "exitCode") is .Some(_) {
+        let sandbox = json_field_str(result, "sandbox") ?? rt.config.sandbox.clone()
+        let data = std.json.object()
+        data.push("sandbox", json_str(sandbox))
+        if sandbox == "docker" {
+            data.push("image", json_str(json_field_str(result, "image") ?? rt.config.docker_image.clone()))
+            if json_field_str(result, "containerName") is .Some(container) { data.push("containerName", json_str(container)) }
+        }
+        data.push("argv", json_field(result, "argv") ?? .Null)
+        if json_field(result, "requestedArgv") is .Some(requested) { data.push("requestedArgv", requested) }
+        data.push("cwd", json_field(result, "cwd") ?? json_str("."))
+        data.push("exitCode", json_field(result, "exitCode") ?? .Null)
+        data.push("signal", json_field(result, "signal") ?? .Null)
+        data.push("timedOut", json_bool(json_field_bool(result, "timedOut") ?? false))
+        data.push("aborted", json_bool(json_field_bool(result, "aborted") ?? false))
+        data.push("durationMs", json_u64(json_field_u64(result, "durationMs") ?? 0))
+        data.push("stdoutBytes", json_u64(std.bytes.of_str(json_field_str(result, "stdout") ?? "").len()))
+        data.push("stderrBytes", json_u64(std.bytes.of_str(json_field_str(result, "stderr") ?? "").len()))
+        let _ = rt.session.append("process/exec", data.finish(), rt.now)?
+    }
+}
+
+priv fn repair_call(mut rt: Runtime, call: CollectedCall, errors: Vec<SchemaError>) -> (std.json.Value, bool, std.json.Value) needs { std.sys.Clock, std.sys.Random, http.Client } {
+    let schema = if rt.tools.get(call.name) is .Some(def) { def.parameters } else { std.json.Value.Null }
+    let info = std.json.object()
+    info.push("attempt", json_u64(1))
+    info.push("accepted", json_bool(false))
+    let repaired: Option<str> = try {
+        .Some(rt.llm.repair_tool_args(empty_llm_request(), call.name, schema, call.args_raw, schema_errors_json(errors))?)
+    } catch {
+        LlmError { message, .. } => {
+            info.push("error", json_str(message))
+            .None
+        },
+    }
+    let args: std.json.Value = .Null
+    let accepted = false
+    if repaired is .Some(raw) {
+        info = std.json.object()
+        info.push("attempt", json_u64(1))
+        info.push("rawArgs", json_str(raw))
+        let parsed = parse_args(raw)
+        if parsed is .Some(candidate) {
+            let recheck = rt.tools.validate_args(call.name, candidate)
+            if recheck.ok {
+                args = candidate
+                accepted = true
+                info.push("accepted", json_bool(true))
+            } else {
+                info.push("accepted", json_bool(false))
+                info.push("errors", schema_errors_json(recheck.errors))
+            }
+        } else {
+            info.push("accepted", json_bool(false))
+            let bad: Vec<SchemaError> = Vec.new()
+            bad.push(SchemaError { path: "$", message: "invalid JSON" })
+            info.push("errors", schema_errors_json(bad))
+        }
+    }
+    (args, accepted, info.finish())
+}
+
+/// Run one user turn to a stop decision.
+pub fn run_turn(move rt: Runtime, text: str, aborted: bool) -> (Runtime, TurnResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } fails { Error } {
+    let turn = next_turn(rt.session)
+    let begin = std.json.object()
+    begin.push("turn", json_u64(turn))
+    let _ = rt.session.append("turn/begin", begin.finish(), rt.now)?
+    let input = std.json.object()
+    input.push("text", json_str(text))
+    let _ = rt.session.append("user/input", input.finish(), rt.now)?
+
+    let step: u64 = 0
+    let stop_reason = "completed"
+    let fatal_code: Option<str> = .None
+    let fatal_message: Option<str> = .None
+    let final_text = ""
+    let force_compaction = false
+    let overflow_compacted = false
+
+    loop {
+        if aborted {
+            let decision = before_stop(mut rt, step, .None, true)?
+            append_stop(mut rt, turn, step, StopDecision { stop: decision.stop, reason: decision.reason.clone() })?
+            stop_reason = decision.reason
+            break
+        }
+        step += 1
+        let step_begin = std.json.object()
+        step_begin.push("turn", json_u64(turn))
+        step_begin.push("step", json_u64(step))
+        let step_now = rt.now.clone()
+        let _ = rt.session.append("step/begin", step_begin.finish(), step_now)?
+
+        let prepared = try { before_step(mut rt, turn, step, step == 1, force_compaction)? } catch {
+            Error { code, message, .. } => {
+                let err = std.json.object()
+                err.push("turn", json_u64(turn))
+                err.push("step", json_u64(step))
+                err.push("message", json_str(message))
+                err.push("code", json_str(code))
+                let _ = rt.session.append("step/error", err.finish(), rt.now)?
+                fatal_code = .Some(code.clone())
+                fatal_message = .Some(message.clone())
+                stop_reason = "before_step_error"
+                break
+            },
+        }
+        force_compaction = false
+
+        let request = LlmRequest {
+            messages: copy_messages(prepared.messages),
+            tools: prepared.tools,
+            cache_breakpoints: cache_breakpoints(),
+            request_hash: .Some(prepared.request_hash.clone()),
+            payload_hash: .Some(prepared.payload_hash.clone()),
+            model: .Some(rt.config.model.clone()),
+            max_tokens: .None,
+            aborted: aborted,
+        }
+        let outcome = stream_recorded(mut rt, request)
+        flush_retry_notes(mut rt)?
+        if outcome.error is .Some(err) {
+            let logged = std.json.object()
+            logged.push("turn", json_u64(turn))
+            logged.push("step", json_u64(step))
+            logged.push("code", json_str(err.code))
+            logged.push("message", json_str(err.message))
+            logged.push("status", json_opt_u64(err.status))
+            let _ = rt.session.append("llm/error", logged.finish(), rt.now)?
+            if err.code == LLM_CONTEXT_OVERFLOW && !overflow_compacted {
+                overflow_compacted = true
+                force_compaction = true
+                let ended = std.json.object()
+                ended.push("turn", json_u64(turn))
+                ended.push("step", json_u64(step))
+                ended.push("retryAfterCompaction", json_bool(true))
+                let _ = rt.session.append("step/end", ended.finish(), rt.now)?
+                step -= 1
+                continue
+            }
+            fatal_code = .Some(err.code.clone())
+            fatal_message = .Some(err.message.clone())
+            stop_reason = if err.code == LLM_ABORTED { "aborted" } else { "llm_error" }
+            break
+        }
+
+        let collected = collect_events(clone_events(outcome.events))
+        let assistant = std.json.object()
+        assistant.push("text", json_str(collected.text))
+        assistant.push("toolCalls", calls_json(collected.tool_calls))
+        if collected.assistant_blocks is .Some(blocks) && blocks.len() > 0 {
+            let copied: Vec<std.json.Value> = Vec.new()
+            for block in blocks { copied.push(block.clone()) }
+            assistant.push("providerContent", json_list(copied))
+        }
+        let stream = std.json.object()
+        stream.push("turn", json_u64(turn))
+        stream.push("step", json_u64(step))
+        stream.push("assistant", assistant.finish())
+        if collected.usage is .Some(usage) { stream.push("usage", loop_usage_json(usage)) } else { stream.push("usage", .Null) }
+        stream.push("finishReason", json_str(collected.finish_reason))
+        if collected.error is .Some(ferr) { stream.push("streamError", loop_finish_error_json(ferr)) } else { stream.push("streamError", .Null) }
+        stream.push("rawStream", raw_stream_json(outcome.events))
+        let _ = rt.session.append("llm/stream", stream.finish(), rt.now)?
+        if collected.usage is .Some(usage) {
+            let cache = std.json.object()
+            cache.push("turn", json_u64(turn))
+            cache.push("step", json_u64(step))
+            cache.push("model", json_str(rt.config.model))
+            cache.push("inputTokens", json_u64(usage.input_tokens))
+            cache.push("outputTokens", json_u64(usage.output_tokens))
+            cache.push("cacheReadTokens", json_u64(usage.cache_read_tokens))
+            cache.push("cacheWriteTokens", json_u64(usage.cache_write_tokens))
+            cache.push("hitRate", json_f64(hit_rate(usage)))
+            let _ = rt.session.append("cache/usage", cache.finish(), rt.now)?
+        }
+        final_text = collected.text.clone()
+
+        if collected.tool_calls.len() > 0 {
+            for call in collected.tool_calls {
+                let call_data = std.json.object()
+                call_data.push("turn", json_u64(turn))
+                call_data.push("step", json_u64(step))
+                call_data.push("toolCallId", json_str(call.id))
+                call_data.push("name", json_str(call.name))
+                call_data.push("argsRaw", json_str(call.args_raw))
+                let _ = rt.session.append("tool/call", call_data.finish(), rt.now)?
+
+                let tool_def = rt.tools.get(call.name)
+                let args: std.json.Value = std.json.object().finish()
+                let args_valid = false
+                let validation_errors: Vec<SchemaError> = Vec.new()
+                if tool_def is .Some(_) {
+                    let parsed = parse_args(call.args_raw)
+                    if parsed is .None {
+                        validation_errors.push(SchemaError { path: "$", message: "invalid JSON args: ${parse_args_error(call.args_raw)}" })
+                    }
+                    if parsed is .Some(value) {
+                        args = value
+                        let check = rt.tools.validate_args(call.name, args)
+                        args_valid = check.ok
+                        for err in check.errors { validation_errors.push(SchemaError { path: err.path.clone(), message: err.message.clone() }) }
+                    }
+                    if !args_valid {
+                        let repaired = repair_call(mut rt, CollectedCall { id: call.id.clone(), name: call.name.clone(), args_raw: call.args_raw.clone() }, validation_errors)
+                        flush_retry_notes(mut rt)?
+                        if repaired.1 {
+                            args = repaired.0
+                            args_valid = true
+                        }
+                        let repair_event = std.json.object()
+                        repair_event.push("toolCallId", json_str(call.id))
+                        repair_event.push("tool", json_str(call.name))
+                        repair_event.push("originalErrors", schema_errors_json(validation_errors))
+                        match repaired.2 {
+                            .Object { keys, values } => {
+                                for i in 0..std.num.min(keys.len(), values.len()) { repair_event.push(keys.get(i), values.get(i)) }
+                            },
+                            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+                        }
+                        let _ = rt.session.append("tool/repair", repair_event.finish(), rt.now)?
+                    }
+                }
+
+                let result_obj: std.json.Value = .Null
+                let ok = false
+                let denied = false
+                if tool_def is .None {
+                    result_obj = tool_error("TOOL_NOT_FOUND", "unknown tool: ${call.name}", .None)
+                } else if !args_valid {
+                    result_obj = tool_error("TOOL_SCHEMA_INVALID", "invalid arguments for ${call.name}", .Some(schema_errors_json(validation_errors)))
+                } else if tool_def is .Some(def) {
+                    let gate = before_tool(mut rt, ToolDef {
+                        name: def.name.clone(),
+                        description: def.description.clone(),
+                        parameters: def.parameters.clone(),
+                        tier: def.tier,
+                        mutates: def.mutates,
+                    }, args, call.id)
+                    if !gate.allowed {
+                        let code = gate.error_code ?? "PERMISSION_DENIED"
+                        let message = gate.error_message ?? "denied"
+                        result_obj = tool_error(code, message, .None)
+                        denied = true
+                    } else {
+                        let host = ToolHost { ws: copy_workspace(rt.fs), process: copy_process(rt.process) }
+                        let exec = rt.tools.execute(call.name, args, host)
+                        result_obj = exec.result
+                        ok = exec.ok
+                        audit_side_effect(mut rt, call.name, args, result_obj, ok)?
+                    }
+                }
+
+                let after = after_tool(mut rt, call.name, call.id, tool_def, args, result_obj, ok)?
+                let result_event = std.json.object()
+                result_event.push("turn", json_u64(turn))
+                result_event.push("step", json_u64(step))
+                result_event.push("toolCallId", json_str(call.id))
+                result_event.push("name", json_str(call.name))
+                result_event.push("content", json_str(after.content))
+                result_event.push("isError", json_bool(!ok))
+                result_event.push("denied", json_bool(denied))
+                result_event.push("aborted", json_bool(json_field_bool(result_obj, "aborted") ?? false))
+                result_event.push("meta", after.meta)
+                result_event.push("ui", after.ui)
+                let _ = rt.session.append("tool/result", result_event.finish(), rt.now)?
+            }
+            let ended = std.json.object()
+            ended.push("turn", json_u64(turn))
+            ended.push("step", json_u64(step))
+            let _ = rt.session.append("step/end", ended.finish(), rt.now)?
+            if aborted {
+                let decision = before_stop(mut rt, step, .None, true)?
+                append_stop(mut rt, turn, step, StopDecision { stop: decision.stop, reason: decision.reason.clone() })?
+                stop_reason = decision.reason
+                break
+            }
+            if rt.config.max_steps > 0 && step >= rt.config.max_steps {
+                let decision = before_stop(mut rt, step, .None, false)?
+                append_stop(mut rt, turn, step, StopDecision { stop: decision.stop, reason: decision.reason.clone() })?
+                stop_reason = decision.reason
+                break
+            }
+            continue
+        }
+
+        let decision = before_stop(mut rt, step, .Some(collected.finish_reason.clone()), aborted)?
+        append_stop(mut rt, turn, step, StopDecision { stop: decision.stop, reason: decision.reason.clone() })?
+        let ended = std.json.object()
+        ended.push("turn", json_u64(turn))
+        ended.push("step", json_u64(step))
+        let _ = rt.session.append("step/end", ended.finish(), rt.now)?
+        if decision.stop {
+            stop_reason = decision.reason
+            break
+        }
+    }
+
+    let end = std.json.object()
+    end.push("turn", json_u64(turn))
+    end.push("stopped", json_bool(true))
+    end.push("reason", json_str(stop_reason))
+    end.push("steps", json_u64(step))
+    end.push("text", json_str(final_text))
+    if fatal_code is .Some(code) {
+        let err = std.json.object()
+        err.push("code", json_str(code))
+        err.push("message", json_str(fatal_message ?? ""))
+        end.push("error", err.finish())
+    } else {
+        end.push("error", .Null)
+    }
+    let _ = rt.session.append("turn/end", end.finish(), rt.now)?
+    (rt, TurnResult {
+        ok: fatal_code is .None && !failed_stop(stop_reason),
+        text: final_text,
+        stop_reason,
+        steps: step,
+        turn,
+        error_code: fatal_code,
+        error_message: fatal_message,
+    })
+}

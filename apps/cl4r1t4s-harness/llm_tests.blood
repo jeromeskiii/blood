@@ -1,0 +1,470 @@
+namespace clh
+
+priv fn llm_msg(role: str, content: str) -> Message {
+    Message {
+        role: role.clone(),
+        content: content.clone(),
+        tool_calls: .None,
+        provider_content: .None,
+        tool_call_id: .None,
+        name: .None,
+        is_error: .None,
+        aborted: .None,
+        content_sha256: .None,
+        content_scrubbed: .None,
+    }
+}
+
+priv fn retry_wrap(move inner: MockLlm, max_attempts: u64, base_delay_ms: u64, random: f64) -> RetryLlm {
+    let retry = RetryLlm.wrap(.Mock(inner))
+    retry.max_attempts = max_attempts
+    retry.base_delay_ms = base_delay_ms
+    retry.max_delay_ms = 1000
+    retry.random_unit = .Some(random)
+    retry.sleep_live = false
+    retry
+}
+
+priv fn collect_retry(mut retry: RetryLlm) -> Collected needs { std.sys.Clock, std.sys.Random, http.Client } fails { LlmError } {
+    collect_outcome(retry.stream(empty_llm_request()))?
+}
+
+priv fn sse_pair(event: str, data: str) -> str {
+    "event: ${event}\ndata: ${data}\n\n"
+}
+
+priv fn anthropic_sse() -> str {
+    let out = ""
+    out.push(sse_pair("message_start", "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":40,\"cache_read_input_tokens\":60,\"cache_creation_input_tokens\":20,\"output_tokens\":1}}}"))
+    out.push(sse_pair("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}"))
+    out.push(sse_pair("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}"))
+    out.push(sse_pair("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_1\"}}"))
+    out.push(sse_pair("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"))
+    out.push(sse_pair("content_block_start", "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"))
+    out.push(sse_pair("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Reading\"}}"))
+    out.push(sse_pair("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":1}"))
+    out.push(sse_pair("content_block_start", "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"fs_read\",\"input\":{}}}"))
+    out.push(sse_pair("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}"))
+    out.push(sse_pair("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.txt\\\"}\"}}"))
+    out.push(sse_pair("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":2}"))
+    out.push(sse_pair("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":18}}"))
+    out.push(sse_pair("message_stop", "{\"type\":\"message_stop\"}"))
+    out
+}
+
+priv fn tool_schema() -> std.json.Value fails { LlmError } {
+    try { std.json.decode<std.json.Value>("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}")? } catch { std.json.Bad { .. } => fail llm_error(LLM_INVALID_REQUEST, "schema") }
+}
+
+test "E1: retryable 429/5xx back off with jitter, cap attempts, and log failed attempts" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let script: Vec<MockItem> = Vec.new()
+        script.push(mock_fail(LLM_SERVER, .Some(503)))
+        script.push(mock_fail(LLM_RATE_LIMIT, .Some(429)))
+        script.push(mock_stream("recovered"))
+        let retry = retry_wrap(move MockLlm.new(move script), 3, 100, 1.0)
+        let result = collect_retry(mut retry)?
+        assert result.text == "recovered"
+        assert retry.delays == [100, 200]
+        assert retry.notes.len() == 2
+        assert retry.notes[0].code == LLM_SERVER
+        assert retry.notes[1].code == LLM_RATE_LIMIT
+        assert retry.notes[0].will_retry
+        assert retry.notes[1].will_retry
+
+        let jitter_script: Vec<MockItem> = Vec.new()
+        jitter_script.push(mock_fail(LLM_SERVER, .None))
+        jitter_script.push(mock_stream("ok"))
+        let jitter = retry_wrap(move MockLlm.new(move jitter_script), 3, 100, 0.0)
+        let _ = collect_retry(mut jitter)?
+        assert jitter.delays == [50]
+
+        let exhaust_script: Vec<MockItem> = Vec.new()
+        exhaust_script.push(mock_fail(LLM_SERVER, .None))
+        exhaust_script.push(mock_fail(LLM_SERVER, .None))
+        let exhausted = retry_wrap(move MockLlm.new(move exhaust_script), 2, 200, 1.0)
+        let failed = try { let _ = collect_retry(mut exhausted)?; false } catch {
+            LlmError { code, .. } => code == LLM_SERVER,
+        }
+        assert failed
+    }
+}
+
+test "E1/K1: stream drop before any tool_use retries without duplicating buffered text" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let drop = mock_stream("DISCARDED-ATTEMPT")
+        drop.fail = .Some(MockFail { code: LLM_STREAM_DROP, status: .None, message: .None, after_text: true, after_tool_use: false, after_index: .None })
+        let script: Vec<MockItem> = Vec.new()
+        script.push(drop)
+        script.push(mock_stream("FINAL"))
+        let retry = retry_wrap(move MockLlm.new(move script), 2, 10, 1.0)
+        let res = collect_retry(mut retry)?
+        assert res.text == "FINAL"
+        assert retry.notes.len() == 1
+        assert retry.notes[0].reason == "stream_drop_before_tool_use"
+    }
+}
+
+test "E1: stream drop after tool_use is a repair event, not a naive retry" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let calls: Vec<MockCall> = Vec.new()
+        calls.push(MockCall { id: .Some("c1"), name: "fs_read", args_raw: "{\"path\":\"a.txt\"}", split: true })
+        let item = MockItem {
+            kind: "stream",
+            text: .None,
+            tool_calls: calls,
+            usage: .None,
+            finish_reason: .None,
+            fail: .Some(MockFail { code: LLM_STREAM_DROP, status: .None, message: .None, after_text: false, after_tool_use: true, after_index: .None }),
+            summary: .None,
+            args_raw: .None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        }
+        let script: Vec<MockItem> = Vec.new()
+        script.push(item)
+        script.push(mock_stream("SHOULD-NOT-BE-CALLED"))
+        let inner = MockLlm.new(move script)
+        let outcome = inner.stream(empty_llm_request())
+        let collected_partial = collect_events(outcome.events)
+        assert collected_partial.tool_calls.len() == 1
+
+        let again: Vec<MockItem> = Vec.new()
+        let calls2: Vec<MockCall> = Vec.new()
+        calls2.push(MockCall { id: .Some("c1"), name: "fs_read", args_raw: "{\"path\":\"a.txt\"}", split: true })
+        again.push(MockItem {
+            kind: "stream",
+            text: .None,
+            tool_calls: calls2,
+            usage: .None,
+            finish_reason: .None,
+            fail: .Some(MockFail { code: LLM_STREAM_DROP, status: .None, message: .None, after_text: false, after_tool_use: true, after_index: .None }),
+            summary: .None,
+            args_raw: .None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        })
+        again.push(mock_stream("SHOULD-NOT-BE-CALLED"))
+        let retry = retry_wrap(move MockLlm.new(move again), 3, 200, 1.0)
+        let res = collect_retry(mut retry)?
+        assert res.tool_calls.len() == 1
+        assert res.tool_calls[0].args_raw == "{\"path\":\"a.txt\"}"
+        assert res.finish_reason == "error"
+        if res.error is .Some(err) {
+            assert err.code == LLM_STREAM_DROP_AFTER_TOOL_USE
+        } else {
+            assert false
+        }
+        if retry.inner is .Mock(mock) {
+            assert mock.script.len() == 1
+        } else {
+            assert false
+        }
+        assert retry.notes.len() == 1
+        assert retry.notes[0].category == "repair"
+        assert !retry.notes[0].will_retry
+    }
+}
+
+test "K3: replay adapter fails closed on derivation mismatch and template version change" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let fixture = load_fixture("apps/cl4r1t4s-harness/fixtures/week1-hello.jsonl")?
+        let template_fail = try {
+            let _ = ReplayLlm.open(move fixture, .Some("different-template"), .None, false)?
+            false
+        } catch {
+            LlmError { code, .. } => code == FIXTURE_TEMPLATE_MISMATCH,
+        }
+        assert template_fail
+
+        let bad = load_fixture("apps/cl4r1t4s-harness/fixtures/week1-hello.jsonl")?
+        let exchanges: Vec<std.json.Value> = Vec.new()
+        for i in 0..bad.exchanges.len() {
+            let ex = bad.exchanges[i]
+            if i == 0 {
+                let rebuilt = std.json.object()
+                match ex {
+                    .Object { keys, values } => {
+                        let n = std.num.min(keys.len(), values.len())
+                        for j in 0..n {
+                            if keys.get(j) != "requestHash" { rebuilt.push(keys.get(j), values.get(j).clone()) }
+                        }
+                    },
+                    .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+                }
+                rebuilt.push("requestHash", json_str("deadbeef"))
+                exchanges.push(rebuilt.finish())
+            } else {
+                exchanges.push(ex.clone())
+            }
+        }
+        let replay = ReplayLlm.open(move LlmFixture { header: bad.header.clone(), exchanges }, .Some(json_field_str(bad.header, "promptTemplateVersion") ?? ""), .None, false)?
+        let req = empty_llm_request()
+        req.request_hash = .Some("not-deadbeef")
+        let mismatch = try {
+            let _ = collect_outcome(replay.stream(req))?
+            false
+        } catch {
+            LlmError { code, .. } => code == FIXTURE_DERIVATION_MISMATCH,
+        }
+        assert mismatch
+    }
+}
+
+test "D2/K1: Anthropic adapter maps Messages SSE, wires cache breakpoints, and round-trips thinking" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let replies: Vec<HttpReply> = Vec.new()
+    replies.push(HttpReply { status: 200, body: anthropic_sse() })
+    let adapter = AnthropicLlm.new("anth-test-key", "claude-sonnet-5-5", move ScriptedHttp.new(move replies))
+    let schema = tool_schema()?
+    let tools: Vec<LlmTool> = Vec.new()
+    tools.push(LlmTool { name: "fs_read", description: "read", parameters: schema.clone() })
+    tools.push(LlmTool { name: "fs_write", description: "write", parameters: schema })
+    let messages: Vec<Message> = Vec.new()
+    messages.push(llm_msg("system", "FROZEN SYSTEM"))
+    messages.push(llm_msg("user", "read a"))
+    let request = LlmRequest {
+        messages,
+        tools,
+        cache_breakpoints: cache_breakpoints(),
+        request_hash: .None,
+        payload_hash: .None,
+        model: .None,
+        max_tokens: .None,
+        aborted: false,
+    }
+    let collected = collect_outcome(adapter.stream(request))?
+    assert adapter.http.calls.len() == 1
+    let call = adapter.http.calls[0]
+    assert call.url == "https://api.anthropic.com/v1/messages"
+    assert http_header(call, "x-api-key") == .Some("anth-test-key")
+    assert http_header(call, "anthropic-version") == .Some("2026-10-21")
+    let body = try { std.json.decode<std.json.Value>(call.body)? } catch { std.json.Bad { .. } => fail llm_error(LLM_INVALID_REQUEST, "body") }
+    assert json_field_bool(body, "stream") == .Some(true)
+    let system = json_field(body, "system") ?? .Null
+    let sys0 = try { std.json.Value.at(system, 0)? } catch { NotFound { .. } => fail llm_error(LLM_INVALID_REQUEST, "system") }
+    assert json_field_str(sys0, "text") == .Some("FROZEN SYSTEM")
+    let sys_cache = json_field(sys0, "cache_control") ?? .Null
+    assert json_field_str(sys_cache, "type") == .Some("ephemeral")
+    assert json_field_str(sys_cache, "ttl") == .Some("1h")
+    let tools_json = json_field(body, "tools") ?? .Null
+    let tool0 = try { std.json.Value.at(tools_json, 0)? } catch { NotFound { .. } => fail llm_error(LLM_INVALID_REQUEST, "tool0") }
+    let tool1 = try { std.json.Value.at(tools_json, 1)? } catch { NotFound { .. } => fail llm_error(LLM_INVALID_REQUEST, "tool1") }
+    assert json_field(tool0, "cache_control") is .None
+    let tool_cache = json_field(tool1, "cache_control") ?? .Null
+    assert json_field_str(tool_cache, "ttl") == .Some("1h")
+    let schema_path = json_field(json_field(tool1, "input_schema") ?? .Null, "properties") ?? .Null
+    let path_schema = json_field(schema_path, "path") ?? .Null
+    assert json_field_str(path_schema, "type") == .Some("string")
+    let msgs = json_field(body, "messages") ?? .Null
+    let msg0 = try { std.json.Value.at(msgs, 0)? } catch { NotFound { .. } => fail llm_error(LLM_INVALID_REQUEST, "msg") }
+    assert json_field_str(msg0, "role") == .Some("user")
+
+    assert collected.text == "Reading"
+    assert collected.tool_calls.len() == 1
+    assert collected.tool_calls[0].id == "toolu_1"
+    assert collected.tool_calls[0].name == "fs_read"
+    assert collected.tool_calls[0].args_raw == "{\"path\":\"a.txt\"}"
+    assert collected.finish_reason == "tool_calls"
+    if collected.usage is .Some(usage) {
+        assert usage.input_tokens == 120
+        assert usage.output_tokens == 18
+        assert usage.cache_read_tokens == 60
+        assert usage.cache_write_tokens == 20
+    } else {
+        assert false
+    }
+    if collected.assistant_blocks is .Some(blocks) {
+        assert blocks.len() == 3
+        assert json_field_str(blocks[0], "type") == .Some("thinking")
+        assert json_field_str(blocks[0], "thinking") == .Some("plan")
+        assert json_field_str(blocks[0], "signature") == .Some("sig_1")
+        assert json_field_str(blocks[1], "text") == .Some("Reading")
+        assert json_field_str(blocks[2], "type") == .Some("tool_use")
+        let input = json_field(blocks[2], "input") ?? .Null
+        assert json_field_str(input, "path") == .Some("a.txt")
+    }
+
+    let history: Vec<Message> = Vec.new()
+    history.push(llm_msg("system", "FROZEN SYSTEM"))
+    history.push(llm_msg("user", "read a"))
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(ToolCall { id: "toolu_1", name: "fs_read", args_raw: "{\"path\":\"a.txt\"}" })
+    let blocks_json: std.json.Value = if collected.assistant_blocks is .Some(blocks) { json_list(blocks) } else { .Null }
+    history.push(Message {
+        role: "assistant",
+        content: "Reading",
+        tool_calls: .Some(calls),
+        provider_content: .Some(blocks_json.clone()),
+        tool_call_id: .None,
+        name: .None,
+        is_error: .None,
+        aborted: .None,
+        content_sha256: .None,
+        content_scrubbed: .None,
+    })
+    history.push(Message {
+        role: "tool",
+        content: "hello",
+        tool_calls: .None,
+        provider_content: .None,
+        tool_call_id: .Some("toolu_1"),
+        name: .None,
+        is_error: .Some(false),
+        aborted: .None,
+        content_sha256: .None,
+        content_scrubbed: .None,
+    })
+    let converted = to_anthropic_messages(history)
+    assert converted.system == "FROZEN SYSTEM"
+    let assistant = try { std.json.Value.at(converted.messages, 1)? } catch { NotFound { .. } => fail llm_error(LLM_INVALID_REQUEST, "assistant") }
+    assert std.json.encode(json_field(assistant, "content") ?? .Null) == std.json.encode(blocks_json)
+    let tool_msg = try { std.json.Value.at(converted.messages, 2)? } catch { NotFound { .. } => fail llm_error(LLM_INVALID_REQUEST, "tool") }
+    let tool_content = json_field(tool_msg, "content") ?? .Null
+    let tool_block = try { std.json.Value.at(tool_content, 0)? } catch { NotFound { .. } => fail llm_error(LLM_INVALID_REQUEST, "tool block") }
+    assert json_field_str(tool_block, "type") == .Some("tool_result")
+    assert json_field_str(tool_block, "tool_use_id") == .Some("toolu_1")
+    }
+}
+
+test "E1: Anthropic adapter maps auth, rate-limit, server, and context errors" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let cases_status: Vec<u64> = [401, 429, 529, 400]
+    let cases_body: Vec<str> = [
+        "{\"error\":{\"type\":\"authentication_error\"}}",
+        "{\"error\":{\"type\":\"rate_limit_error\"}}",
+        "{\"error\":{\"type\":\"overloaded_error\"}}",
+        "{\"error\":{\"message\":\"prompt is too long\"}}",
+    ]
+    let cases_code: Vec<str> = [LLM_AUTH, LLM_RATE_LIMIT, LLM_SERVER, LLM_CONTEXT_OVERFLOW]
+    for i in 0..cases_status.len() {
+        let replies: Vec<HttpReply> = Vec.new()
+        replies.push(HttpReply { status: cases_status[i], body: cases_body[i].clone() })
+        let adapter = AnthropicLlm.new("x", "claude-sonnet-5-5", move ScriptedHttp.new(move replies))
+        let messages: Vec<Message> = Vec.new()
+        messages.push(llm_msg("user", "hi"))
+        let request = LlmRequest {
+            messages,
+            tools: Vec.new(),
+            cache_breakpoints: Vec.new(),
+            request_hash: .None,
+            payload_hash: .None,
+            model: .None,
+            max_tokens: .None,
+            aborted: false,
+        }
+        let failed = try {
+            let _ = collect_outcome(adapter.stream(request))?
+            false
+        } catch {
+            LlmError { code, .. } => code == cases_code[i],
+        }
+        assert failed
+    }
+    }
+}
+
+test "OpenAI adapter maps chat SSE text, tool deltas, and usage" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let body = ""
+    body.push("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n")
+    body.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n")
+    body.push("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n")
+    body.push("data: [DONE]\n")
+    let replies: Vec<HttpReply> = Vec.new()
+    replies.push(HttpReply { status: 200, body })
+    let adapter = OpenAiLlm.new("sk-test", "gpt-4o-mini", move ScriptedHttp.new(move replies))
+    let messages: Vec<Message> = Vec.new()
+    messages.push(llm_msg("user", "hi"))
+    let request = LlmRequest {
+        messages,
+        tools: Vec.new(),
+        cache_breakpoints: Vec.new(),
+        request_hash: .None,
+        payload_hash: .None,
+        model: .None,
+        max_tokens: .None,
+        aborted: false,
+    }
+    let collected = collect_outcome(adapter.stream(request))?
+    assert adapter.http.calls.len() == 1
+    assert adapter.http.calls[0].url == "https://api.openai.com/v1/chat/completions"
+    assert http_header(adapter.http.calls[0], "authorization") == .Some("Bearer sk-test")
+    assert collected.text == "Hi"
+    assert collected.tool_calls.len() == 1
+    assert collected.tool_calls[0].name == "fs_read"
+    assert collected.tool_calls[0].args_raw == "{\"path\":\"a.txt\"}"
+    assert collected.finish_reason == "tool_calls"
+    if collected.usage is .Some(usage) {
+        assert usage.input_tokens == 11
+        assert usage.output_tokens == 4
+        assert usage.cache_read_tokens == 3
+    } else {
+        assert false
+    }
+    }
+}
+
+test "live OpenAI adapter posts SSE through the HTTP client stub" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let body = ""
+        body.push("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n")
+        body.push("data: [DONE]\n")
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, body)
+        let adapter = OpenAiLlm.live("sk-live", "gpt-4o-mini")
+        let messages: Vec<Message> = Vec.new()
+        messages.push(llm_msg("user", "hi"))
+        let request = LlmRequest {
+            messages,
+            tools: Vec.new(),
+            cache_breakpoints: Vec.new(),
+            request_hash: .None,
+            payload_hash: .None,
+            model: .None,
+            max_tokens: .None,
+            aborted: false,
+        }
+        let collected = collect_outcome(adapter.stream(request))?
+        assert collected.text == "Hi"
+        assert collected.finish_reason == "stop"
+        assert adapter.http.calls.len() == 0
+    }
+}
+
+test "live OpenAI adapter maps a stubbed 401 to an auth error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 401, "{\"error\":{\"message\":\"bad key\"}}")
+        let adapter = OpenAiLlm.live("sk-live", "gpt-4o-mini")
+        let failed = try {
+            let _ = collect_outcome(adapter.stream(empty_llm_request()))?
+            false
+        } catch {
+            LlmError { code, status, .. } => code == LLM_AUTH && status == .Some(401),
+        }
+        assert failed
+    }
+}
+
+test "live OpenAI adapter maps a stub transport failure to a stream drop" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat/completions" }, http.RequestError.Connect { detail: "refused" })
+        let adapter = OpenAiLlm.live("sk-live", "gpt-4o-mini")
+        let failed = try {
+            let _ = collect_outcome(adapter.stream(empty_llm_request()))?
+            false
+        } catch {
+            LlmError { code, message, .. } => code == LLM_STREAM_DROP && message.contains("network error"),
+        }
+        assert failed
+    }
+}
+
+test "live Anthropic adapter posts Messages SSE through the HTTP client stub" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, anthropic_sse())
+        let adapter = AnthropicLlm.live("anth-live", "claude-sonnet-5-5")
+        let collected = collect_outcome(adapter.stream(empty_llm_request()))?
+        assert collected.text == "Reading"
+        assert collected.finish_reason == "tool_calls"
+    }
+}

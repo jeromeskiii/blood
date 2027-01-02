@@ -1,0 +1,475 @@
+namespace clh
+
+priv const SESSION_NOW: str = "2026-12-01T00:00:00.000Z"
+
+priv fn clone_opt_str(value: Option<str>) -> Option<str> {
+    if value is .Some(text) { .Some(text.clone()) } else { .None }
+}
+
+priv fn clone_opt_json(value: Option<std.json.Value>) -> Option<std.json.Value> {
+    if value is .Some(json) { .Some(json.clone()) } else { .None }
+}
+
+priv fn clone_calls(calls: Option<Vec<ToolCall>>) -> Option<Vec<ToolCall>> {
+    match calls {
+        .None => .None,
+        .Some(items) => {
+            let out: Vec<ToolCall> = Vec.new()
+            for call in items { out.push(ToolCall { id: call.id.clone(), name: call.name.clone(), args_raw: call.args_raw.clone() }) }
+            .Some(out)
+        }
+    }
+}
+
+priv fn empty_data() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn data_text(text: str) -> std.json.Value {
+    let data = std.json.object()
+    data.push("text", json_str(text))
+    data.finish()
+}
+
+priv fn data_system(text: str, template: str) -> std.json.Value {
+    let data = std.json.object()
+    data.push("text", json_str(text))
+    data.push("templateVersion", json_str(template))
+    data.finish()
+}
+
+priv fn assistant_text(text: str) -> std.json.Value {
+    let assistant = std.json.object()
+    assistant.push("text", json_str(text))
+    let data = std.json.object()
+    data.push("assistant", assistant.finish())
+    data.finish()
+}
+
+priv fn assistant_call(id: str, name: str, args_raw: str) -> std.json.Value {
+    let call = std.json.object()
+    call.push("id", json_str(id))
+    call.push("name", json_str(name))
+    call.push("argsRaw", json_str(args_raw))
+    let calls: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    calls.push(call.finish())
+    let assistant = std.json.object()
+    assistant.push("text", json_str(""))
+    assistant.push("toolCalls", .List { items: calls })
+    let data = std.json.object()
+    data.push("assistant", assistant.finish())
+    data.finish()
+}
+
+priv fn tool_result(id: str, name: str, content: str) -> std.json.Value {
+    let data = std.json.object()
+    data.push("toolCallId", json_str(id))
+    data.push("name", json_str(name))
+    data.push("content", json_str(content))
+    data.push("isError", json_bool(false))
+    data.finish()
+}
+
+priv fn tool_call(id: str, name: str, args_raw: str) -> std.json.Value {
+    let data = std.json.object()
+    data.push("toolCallId", json_str(id))
+    data.push("name", json_str(name))
+    data.push("argsRaw", json_str(args_raw))
+    data.finish()
+}
+
+priv fn make_log(path: str, now: str, pinned: bool) -> SessionLog needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    SessionLog.create(SessionCreate {
+        path: .Some(path.clone()),
+        workspace_root: "/tmp/ws",
+        pinned,
+        session_id: .Some("s1"),
+        now: now.clone(),
+    })?
+}
+
+priv fn request_data(log: SessionLog) -> std.json.Value fails { DeriveError } {
+    let payload_hash = payload_fingerprint(derive_messages(log.entries(), ValidateOptions {})?)
+    let template = json_field_str(log.header, "promptTemplateVersion") ?? ""
+    let tools_hash = "th"
+    let data = std.json.object()
+    data.push("payloadHash", json_str(payload_hash))
+    data.push("toolsHash", json_str(tools_hash))
+    data.push("templateVersion", json_str(template))
+    data.push("requestHash", json_str(request_fingerprint(template, tools_hash, payload_hash)))
+    data.finish()
+}
+
+priv fn perturbed_derive(move entries: Vec<std.json.Value>) -> Vec<Message> {
+    let msgs = derive_v1(entries) catch { DeriveError { .. } => Vec.new() }
+    if msgs.len() == 0 { return msgs }
+    let first = msgs[0]
+    msgs[0] = Message { role: first.role.clone(), content: "${first.content} (perturbed)", tool_calls: clone_calls(first.tool_calls), provider_content: clone_opt_json(first.provider_content), tool_call_id: clone_opt_str(first.tool_call_id), name: clone_opt_str(first.name), is_error: first.is_error, aborted: first.aborted, content_sha256: clone_opt_str(first.content_sha256), content_scrubbed: first.content_scrubbed }
+    msgs
+}
+
+test "session log is append-only JSONL with deriveVersion header" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/sess")?
+        let log = make_log("/sess/session.jsonl", SESSION_NOW, false)?
+        assert (json_field_u64(log.header, "deriveVersion") ?? 0) == DERIVE_VERSION
+        let _ = log.append("system", data_system("sys", PROMPT_TEMPLATE_VERSION), SESSION_NOW)?
+        let _ = log.append("user/input", data_text("hi"), SESSION_NOW)?
+        let _ = log.append("llm/stream", assistant_text("hello"), SESSION_NOW)?
+        let reopened = SessionLog.open("/sess/session.jsonl")?
+        assert (json_field_u64(reopened.header, "deriveVersion") ?? 0) == DERIVE_VERSION
+        assert reopened.events.len() == 3
+        assert (json_field_u64(reopened.events[0], "seq") ?? 0) == 1
+        let messages = derive_messages(reopened.entries(), ValidateOptions {})?
+        assert messages.len() == 3
+        assert messages[0].role == "system"
+        assert messages[0].content == "sys"
+        assert messages[1].role == "user"
+        assert messages[1].content == "hi"
+        assert messages[2].role == "assistant"
+        assert messages[2].content == "hello"
+    }
+}
+
+test "derive is versioned and unknown versions fail" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/sess")?
+        let log = make_log("/sess/session.jsonl", SESSION_NOW, false)?
+        let header = object_set_for_test(log.header, "deriveVersion", json_u64(999))
+        let entries: Vec<std.json.Value> = Vec.new()
+        entries.push(header)
+        let failed = try { let _ = derive_messages(entries, ValidateOptions {})?; false } catch {
+            DeriveError { code, .. } => code == "UNSUPPORTED_DERIVE_VERSION",
+        }
+        assert failed
+    }
+}
+
+priv fn object_set_for_test(value: std.json.Value, key: str, next: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key { out.push(key, next) } else { out.push(keys.get(i), values.get(i)) }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    out.finish()
+}
+
+test "tool calls carry raw JSON arg strings and tool results pair by id" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/sess")?
+        let log = make_log("/sess/session.jsonl", SESSION_NOW, false)?
+        let _ = log.append("system", data_text("sys"), SESSION_NOW)?
+        let _ = log.append("user/input", data_text("read"), SESSION_NOW)?
+        let _ = log.append("llm/stream", assistant_call("c1", "fs_read", "{\"path\":\"a.txt\"}"), SESSION_NOW)?
+        let _ = log.append("tool/result", tool_result("c1", "fs_read", "{\"ok\":true}"), SESSION_NOW)?
+        let messages = derive_messages(log.entries(), ValidateOptions {})?
+        assert messages[2].tool_calls is .Some(calls) && calls[0].args_raw == "{\"path\":\"a.txt\"}"
+        assert messages[3].role == "tool"
+        assert messages[3].tool_call_id == .Some("c1")
+    }
+}
+
+test "compaction events carry payload snapshots and derive uses them" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/sess")?
+        let log = make_log("/sess/session.jsonl", SESSION_NOW, false)?
+        let _ = log.append("system", data_text("sys"), SESSION_NOW)?
+        let _ = log.append("user/input", data_text("old"), SESSION_NOW)?
+        let _ = log.append("llm/stream", assistant_text("old answer"), SESSION_NOW)?
+        let pre = derive_messages(log.entries(), ValidateOptions {})?
+        let post_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        post_items.push(message_value(Message { role: "system", content: "sys" }))
+        post_items.push(message_value(Message { role: "user", content: "<compaction_summary>\nsummary\n</compaction_summary>" }))
+        post_items.push(message_value(Message { role: "user", content: "recent" }))
+        let post: std.json.Value = .List { items: post_items }
+        let post_messages: Vec<Message> = Vec.new()
+        post_messages.push(Message { role: "system", content: "sys" })
+        post_messages.push(Message { role: "user", content: "<compaction_summary>\nsummary\n</compaction_summary>" })
+        post_messages.push(Message { role: "user", content: "recent" })
+        let data = std.json.object()
+        data.push("summary", json_str("summary"))
+        data.push("postMessages", post)
+        data.push("preMessagesHash", json_str(payload_fingerprint(pre)))
+        data.push("postMessagesHash", json_str(payload_fingerprint(post_messages)))
+        let _ = log.append("compaction", data.finish(), SESSION_NOW)?
+        let derived = derive_messages(log.entries(), ValidateOptions {})?
+        assert derived.len() == 3
+        assert derived[1].content.contains("summary")
+        assert derived[2].content == "recent"
+        assert log.validate(ValidateOptions {}).ok
+
+        let perturbed_entries = log.entries()
+        let perturbed: Vec<std.json.Value> = Vec.new()
+        for entry in perturbed_entries {
+            if (json_field_str(entry, "type") ?? "") == "compaction" {
+                let data = json_field(entry, "data") ?? empty_data()
+                let post = json_field(data, "postMessages") ?? empty_data()
+                match post {
+                    .List { items } => {
+                        let rebuilt: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        for i in 0..items.len() {
+                            if i == 1 {
+                                rebuilt.push(object_set_for_test(items.get(i), "content", json_str("<compaction_summary>\nPERTURBED\n</compaction_summary>")))
+                            } else {
+                                rebuilt.push(items.get(i).clone())
+                            }
+                        }
+                        perturbed.push(object_set_for_test(entry, "data", object_set_for_test(data, "postMessages", std.json.Value.List { items: rebuilt })))
+                    },
+                    .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => perturbed.push(entry.clone()),
+                }
+            } else {
+                perturbed.push(entry.clone())
+            }
+        }
+        let perturbed_report = validate_replay(perturbed, ValidateOptions {})
+        assert !perturbed_report.ok
+        let saw_snapshot = false
+        for err in perturbed_report.errors {
+            if err.message.contains("compaction snapshot mismatch") { saw_snapshot = true }
+        }
+        assert saw_snapshot
+    }
+}
+
+test "replay validator passes an intact log and fails on a perturbed log or derive" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/sess")?
+        let log = make_log("/sess/session.jsonl", SESSION_NOW, false)?
+        let _ = log.append("system", data_system("sys", PROMPT_TEMPLATE_VERSION), SESSION_NOW)?
+        let _ = log.append("user/input", data_text("hi"), SESSION_NOW)?
+        let _ = log.append("llm/request", request_data(log)?, SESSION_NOW)?
+        let _ = log.append("llm/stream", assistant_text("hello"), SESSION_NOW)?
+        let _ = log.append("tool/call", tool_call("c1", "fs_read", "{}"), SESSION_NOW)?
+        let _ = log.append("tool/result", tool_result("c1", "fs_read", "{\"x\":1}"), SESSION_NOW)?
+        let _ = log.append("llm/request", request_data(log)?, SESSION_NOW)?
+        let _ = log.seal(SESSION_NOW)?
+        assert log.validate(ValidateOptions {}).ok
+
+        let tampered = log.entries()
+        let changed: Vec<std.json.Value> = Vec.new()
+        for entry in tampered {
+            if (json_field_str(entry, "type") ?? "") == "tool/result" {
+                let data = json_field(entry, "data") ?? empty_data()
+                changed.push(object_set_for_test(entry, "data", object_set_for_test(data, "content", json_str("{\"x\":999}"))))
+            } else {
+                changed.push(entry.clone())
+            }
+        }
+        let tampered_report = validate_replay(changed, ValidateOptions {})
+        assert !tampered_report.ok
+        let saw_mismatch = false
+        for err in tampered_report.errors {
+            if err.message.contains("payload fingerprint mismatch") { saw_mismatch = true }
+        }
+        assert saw_mismatch
+
+        let derive_report = validate_replay(log.entries(), ValidateOptions { derive: .Some(perturbed_derive) })
+        assert !derive_report.ok
+    }
+}
+
+test "repairToolPairing synthesizes an aborted tool_result for dangling calls" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/sess")?
+        let log = make_log("/sess/session.jsonl", SESSION_NOW, false)?
+        let _ = log.append("system", data_text("sys"), SESSION_NOW)?
+        let _ = log.append("user/input", data_text("run"), SESSION_NOW)?
+        let _ = log.append("llm/stream", assistant_call("call_x", "process_exec", "{\"argv\":[\"node\",\"-e\",\"1\"]}"), SESSION_NOW)?
+        let _ = log.append("tool/call", tool_call("call_x", "process_exec", "{\"argv\":[\"node\",\"-e\",\"1\"]}"), SESSION_NOW)?
+        assert find_dangling_tool_calls(log.entries()).len() == 1
+        let synthesized = repair_tool_pairing(mut log, SESSION_NOW)?
+        assert synthesized.len() == 1
+        assert (json_field_bool(json_field(synthesized[0], "data") ?? empty_data(), "synthesized") ?? false)
+        assert (json_field_bool(json_field(synthesized[0], "data") ?? empty_data(), "aborted") ?? false)
+        assert (json_field_bool(json_field(synthesized[0], "data") ?? empty_data(), "isError") ?? false)
+        assert find_dangling_tool_calls(log.entries()).len() == 0
+        let messages = derive_messages(log.entries(), ValidateOptions {})?
+        let saw_tool = false
+        for msg in messages {
+            if msg.role == "tool" {
+                assert msg.aborted == .Some(true)
+                assert msg.content.contains("TOOL_ABORTED")
+                saw_tool = true
+            }
+        }
+        assert saw_tool
+        assert repair_tool_pairing(mut log, SESSION_NOW)?.len() == 0
+    }
+}
+
+priv fn ts_days(created_ms: i64, days: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: (created_ms + days * DAY_MS) * 1000000 })
+}
+
+priv fn retention_header(created: str, pinned: bool) -> std.json.Value {
+    let header = std.json.object()
+    header.push("type", json_str("header"))
+    header.push("version", json_u64(1))
+    header.push("deriveVersion", json_u64(DERIVE_VERSION))
+    header.push("promptTemplateVersion", json_str(PROMPT_TEMPLATE_VERSION))
+    header.push("sessionId", json_str("s1"))
+    header.push("createdAt", json_str(created))
+    header.push("workspaceRoot", json_str("/tmp/ws"))
+    header.push("model", json_str("mock"))
+    header.push("pinned", json_bool(pinned))
+    header.push("toolsHash", json_str("th"))
+    header.finish()
+}
+
+priv fn event_at(seq: u64, ts: str, kind: str, data: std.json.Value) -> std.json.Value {
+    let event = std.json.object()
+    event.push("seq", json_u64(seq))
+    event.push("ts", json_str(ts))
+    event.push("type", json_str(kind))
+    event.push("data", data)
+    event.finish()
+}
+
+test "retention scrubs 7d raw streams, 30d tool results, 1y skeleton, and 90d pins" {
+    let created_ms: i64 = 1767225600000
+    let created = "2026-01-01T00:00:00.000Z"
+    let stream_old = std.json.object()
+    stream_old.push("assistant", json_field(assistant_text("kept"), "assistant") ?? empty_data())
+    let raw_old: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let chunk = std.json.object()
+    chunk.push("type", json_str("text_delta"))
+    chunk.push("text", json_str("x"))
+    raw_old.push(chunk.finish())
+    stream_old.push("rawStream", .List { items: raw_old })
+    let stream_new = std.json.object()
+    stream_new.push("assistant", json_field(assistant_text("new"), "assistant") ?? empty_data())
+    let raw_new: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let chunk2 = std.json.object()
+    chunk2.push("type", json_str("text_delta"))
+    chunk2.push("text", json_str("y"))
+    raw_new.push(chunk2.finish())
+    stream_new.push("rawStream", .List { items: raw_new })
+    let req = std.json.object()
+    req.push("payloadHash", json_str("h"))
+    let entries: Vec<std.json.Value> = Vec.new()
+    entries.push(retention_header(created, false))
+    entries.push(event_at(1, ts_days(created_ms, 32), "llm/stream", stream_old.finish()))
+    entries.push(event_at(2, ts_days(created_ms, 32), "tool/result", tool_result("c1", "fs_read", "hello")))
+    entries.push(event_at(3, ts_days(created_ms, 9), "tool/result", tool_result("c2", "fs_read", "old output")))
+    entries.push(event_at(4, ts_days(created_ms, 9), "llm/request", req.finish()))
+    entries.push(event_at(5, ts_days(created_ms, 38), "llm/stream", stream_new.finish()))
+
+    let report = apply_retention(entries, created_ms + 40 * DAY_MS, .None)?
+    assert report.summary.scrubbed_streams == 1
+    assert report.summary.scrubbed_tool_results == 1
+    let first = json_field(report.entries[1], "data") ?? empty_data()
+    assert (json_field_bool(json_field(first, "rawStream") ?? empty_data(), "scrubbed") ?? false)
+    assert (json_field_str(json_field(first, "assistant") ?? empty_data(), "text") ?? "") == "kept"
+    assert (json_field_bool(first, "bodyScrubbed") ?? false)
+    assert (json_field_str(json_field(report.entries[2], "data") ?? empty_data(), "content") ?? "") == "hello"
+    assert (json_field_bool(json_field(report.entries[3], "data") ?? empty_data(), "contentScrubbed") ?? false)
+
+    let later = apply_retention(entries, created_ms + 400 * DAY_MS, .None)?
+    let old_req = json_field(later.entries[4], "data") ?? empty_data()
+    assert (json_field_bool(old_req, "scrubbedAfterRetention") ?? false)
+
+    let pinned: Vec<std.json.Value> = Vec.new()
+    pinned.push(retention_header(created, true))
+    for i in 1..entries.len() { pinned.push(entries[i].clone()) }
+    let pinned_report = apply_retention(pinned, created_ms + 40 * DAY_MS, .None)?
+    assert pinned_report.summary.scrubbed_streams == 0
+    assert pinned_report.summary.scrubbed_tool_results == 0
+    let expired = apply_retention(pinned, created_ms + 100 * DAY_MS, .None)?
+    assert expired.summary.pin_expired
+    assert !(json_field_bool(expired.header, "pinned") ?? true)
+    assert expired.summary.scrubbed_tool_results == 2
+}
+
+test "retention scrubbing keeps the log verifiable and scrubs compaction snapshots" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/sess")?
+        let created = "2026-01-01T00:00:00.000Z"
+        let created_ms: i64 = 1767225600000
+        let log = make_log("/sess/retention.jsonl", created, false)?
+        let _ = log.append("system", data_system("sys", PROMPT_TEMPLATE_VERSION), created)?
+        let _ = log.append("user/input", data_text("hi"), created)?
+        let _ = log.append("llm/request", request_data(log)?, created)?
+        let stream = assistant_call("c1", "fs_read", "{\"path\":\"a.txt\"}")
+        let with_raw = std.json.object()
+        if json_field(stream, "assistant") is .Some(assistant) { with_raw.push("assistant", assistant) }
+        let raw: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let chunk = std.json.object()
+        chunk.push("type", json_str("text_delta"))
+        chunk.push("text", json_str("x"))
+        raw.push(chunk.finish())
+        with_raw.push("rawStream", .List { items: raw })
+        let _ = log.append("llm/stream", with_raw.finish(), created)?
+        let _ = log.append("tool/call", tool_call("c1", "fs_read", "{\"path\":\"a.txt\"}"), created)?
+        let _ = log.append("tool/result", tool_result("c1", "fs_read", "SECRET-TOOL-OUTPUT"), created)?
+        let _ = log.append("llm/request", request_data(log)?, created)?
+        let done = std.json.object()
+        done.push("assistant", {
+            let assistant = std.json.object()
+            assistant.push("text", json_str("done"))
+            assistant.finish()
+        })
+        let raw2: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let chunk2 = std.json.object()
+        chunk2.push("type", json_str("text_delta"))
+        chunk2.push("text", json_str("y"))
+        raw2.push(chunk2.finish())
+        done.push("rawStream", .List { items: raw2 })
+        let _ = log.append("llm/stream", done.finish(), created)?
+        let pre = derive_messages(log.entries(), ValidateOptions {})?
+        let post_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        post_items.push(message_value(Message { role: "system", content: "sys" }))
+        post_items.push(message_value(Message { role: "user", content: "<compaction_summary>\nsummary\n</compaction_summary>" }))
+        post_items.push(message_value(Message {
+            role: "tool",
+            content: "SECRET-TOOL-OUTPUT",
+            tool_call_id: .Some("c1"),
+            name: .Some("fs_read"),
+            is_error: .Some(false),
+        }))
+        let post_messages: Vec<Message> = Vec.new()
+        post_messages.push(Message { role: "system", content: "sys" })
+        post_messages.push(Message { role: "user", content: "<compaction_summary>\nsummary\n</compaction_summary>" })
+        post_messages.push(Message { role: "tool", content: "SECRET-TOOL-OUTPUT", tool_call_id: .Some("c1"), name: .Some("fs_read"), is_error: .Some(false) })
+        let compact = std.json.object()
+        compact.push("summary", json_str("summary"))
+        compact.push("postMessages", .List { items: post_items })
+        compact.push("preMessagesHash", json_str(payload_fingerprint(pre)))
+        compact.push("postMessagesHash", json_str(payload_fingerprint(post_messages)))
+        let _ = log.append("compaction", compact.finish(), created)?
+        let _ = log.append("llm/request", request_data(log)?, created)?
+        let _ = log.seal(created)?
+        assert log.validate(ValidateOptions {}).ok
+
+        let scrubbed = apply_retention(log.entries(), created_ms + 45 * DAY_MS, .None)?
+        assert scrubbed.summary.scrubbed_tool_results >= 1
+        assert scrubbed.summary.scrubbed_snapshot_tool_results >= 1
+        assert scrubbed.summary.rehashed >= 1
+        let scrub_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for entry in scrubbed.entries { scrub_items.push(entry.clone()) }
+        let scrubbed_json = std.json.encode(std.json.Value.List { items: scrub_items })
+        assert !scrubbed_json.contains("SECRET-TOOL-OUTPUT")
+        let compaction = scrubbed.entries[9]
+        let post = json_field(json_field(compaction, "data") ?? empty_data(), "postMessages") ?? empty_data()
+        match post {
+            .List { items } => {
+                assert (json_field_bool(items.get(2), "contentScrubbed") ?? false)
+                assert (json_field_str(items.get(2), "content") ?? "").starts_with("[scrubbed sha256:")
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => assert false,
+        }
+        assert validate_replay(scrubbed.entries, ValidateOptions {}).ok
+
+        let skeleton = apply_retention(log.entries(), created_ms + 400 * DAY_MS, .None)?
+        assert skeleton.summary.expired_skeleton >= 1
+        let compaction400 = json_field(skeleton.entries[9], "data") ?? empty_data()
+        assert (json_field_bool(compaction400, "scrubbedAfterRetention") ?? false)
+        assert json_field(compaction400, "postMessages") is .Some(_)
+        assert validate_replay(skeleton.entries, ValidateOptions {}).ok
+    }
+}

@@ -1,0 +1,136 @@
+namespace clh
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ManifestFileEntry {
+    pub path: str
+    pub vendor: str
+    pub sha256: str
+    pub bytes: u64
+    pub lines: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CorpusManifest {
+    pub version: u64
+    pub generator: str
+    pub file_count: u64
+    pub total_bytes: u64
+    pub by_vendor: Map<str, u64>
+    pub manifest_hash: str
+    pub files: Vec<ManifestFileEntry>
+}
+
+pub struct ManifestFileInput {
+    pub path: str
+    pub vendor: str
+    pub text: str
+}
+
+pub fn build_manifest(files_with_text: Vec<ManifestFileInput>) -> CorpusManifest fails { std.Malformed } {
+    let entries: Vec<ManifestFileEntry> = Vec.new()
+    let by_vendor: Map<str, u64> = Map.new()
+    let total_bytes: u64 = 0
+    for f in files_with_text {
+        let bytes = std.bytes.of_str(f.text).len()
+        let lines = split_lines(f.text).len()
+        let sha256 = sha256_hex(f.text)
+        let vendor = f.vendor.clone()
+        entries.push(ManifestFileEntry { path: f.path.clone(), vendor: vendor.clone(), sha256, bytes, lines })
+        by_vendor.insert(vendor, (by_vendor.lookup(f.vendor) ?? 0u64) + 1)
+        total_bytes += bytes
+    }
+    entries.sort_by(|a: ManifestFileEntry, b: ManifestFileEntry| -> Ordering {
+        if a.path < b.path { Ordering.Less } else if a.path > b.path { Ordering.Greater } else { Ordering.Equal }
+    })
+    CorpusManifest {
+        version: 1u64,
+        generator: "cl4r1t4s-harness",
+        file_count: entries.len(),
+        total_bytes,
+        by_vendor,
+        manifest_hash: manifest_hash_from_entries(entries)?,
+        files: entries,
+    }
+}
+
+priv fn manifest_hash_from_entries(entries: Vec<ManifestFileEntry>) -> str fails { std.Malformed } {
+    let body = manifest_hash_json(entries)?
+    sha256_hex(body)
+}
+
+/// JSON matching Node `JSON.stringify(entries.map(e => [e.path, e.sha256, e.bytes]))`.
+priv fn manifest_hash_json(entries: Vec<ManifestFileEntry>) -> str fails { std.Malformed } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte('[')
+    let first = true
+    for e in entries {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('[')
+        out.push_str(std.json.encode<str>(e.path))
+        out.push_byte(',')
+        out.push_str(std.json.encode<str>(e.sha256))
+        out.push_byte(',')
+        out.push_str(std.text.show(e.bytes))
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+    std.bytes.to_str(out.view_of())?
+}
+
+pub struct ManifestVerification {
+    pub ok: bool
+    pub hash_matches: bool
+    pub added: Vec<str>
+    pub removed: Vec<str>
+    pub changed: Vec<str>
+    pub unchanged_count: u64
+    pub prior_manifest_hash: Option<str>
+    pub current_manifest_hash: str
+}
+
+pub fn verify_manifest(against: CorpusManifest, current: CorpusManifest) -> ManifestVerification {
+    let prior: Map<str, ManifestFileEntry> = Map.new()
+    for f in against.files {
+        prior.insert(f.path.clone(), ManifestFileEntry { path: f.path.clone(), vendor: f.vendor.clone(), sha256: f.sha256.clone(), bytes: f.bytes, lines: f.lines })
+    }
+    let now: Map<str, ManifestFileEntry> = Map.new()
+    for f in current.files {
+        now.insert(f.path.clone(), ManifestFileEntry { path: f.path.clone(), vendor: f.vendor.clone(), sha256: f.sha256.clone(), bytes: f.bytes, lines: f.lines })
+    }
+    let added: Vec<str> = Vec.new()
+    for k in now.keys_view() {
+        if prior.lookup(k) is .None { added.push(k.clone()) }
+    }
+    added.sort()
+    let removed: Vec<str> = Vec.new()
+    for k in prior.keys_view() {
+        if now.lookup(k) is .None { removed.push(k.clone()) }
+    }
+    removed.sort()
+    let changed: Vec<str> = Vec.new()
+    let unchanged: u64 = 0
+    for k in now.keys_view() {
+        if prior.lookup(k) is .Some(before) && now.lookup(k) is .Some(cur) {
+            if before.sha256 != cur.sha256 || before.bytes != cur.bytes {
+                changed.push(k.clone())
+            } else {
+                unchanged += 1
+            }
+        }
+    }
+    changed.sort()
+    let hash_matches = against.manifest_hash == current.manifest_hash
+    ManifestVerification {
+        ok: added.len() == 0 && removed.len() == 0 && changed.len() == 0 && hash_matches,
+        hash_matches,
+        added,
+        removed,
+        changed,
+        unchanged_count: unchanged,
+        prior_manifest_hash: Option.Some(against.manifest_hash.clone()),
+        current_manifest_hash: current.manifest_hash.clone(),
+    }
+}

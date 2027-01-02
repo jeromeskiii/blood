@@ -1,0 +1,239 @@
+namespace clh
+
+pub struct Compaction {
+    pub running_summary: Option<str>
+}
+
+pub struct CompactResult {
+    pub compacted: bool
+    pub reason: str
+    pub summary: str
+    pub post_messages: Vec<Message>
+}
+
+/// Copy one derived message.
+pub fn copy_message(msg: Message) -> Message {
+    Message {
+        role: msg.role.clone(),
+        content: msg.content.clone(),
+        tool_calls: copy_tool_calls(msg.tool_calls),
+        provider_content: clone_opt_json_msg(msg.provider_content),
+        tool_call_id: clone_opt_msg(msg.tool_call_id),
+        name: clone_opt_msg(msg.name),
+        is_error: msg.is_error,
+        aborted: msg.aborted,
+        content_sha256: clone_opt_msg(msg.content_sha256),
+        content_scrubbed: msg.content_scrubbed,
+    }
+}
+
+priv fn clone_opt_msg(value: Option<str>) -> Option<str> {
+    if value is .Some(text) { .Some(text.clone()) } else { .None }
+}
+
+priv fn clone_opt_json_msg(value: Option<std.json.Value>) -> Option<std.json.Value> {
+    if value is .Some(json) { .Some(json.clone()) } else { .None }
+}
+
+priv fn copy_tool_calls(calls: Option<Vec<ToolCall>>) -> Option<Vec<ToolCall>> {
+    match calls {
+        .None => .None,
+        .Some(items) => {
+            let out: Vec<ToolCall> = Vec.new()
+            for call in items {
+                out.push(ToolCall { id: call.id.clone(), name: call.name.clone(), args_raw: call.args_raw.clone() })
+            }
+            .Some(out)
+        }
+    }
+}
+
+pub fn copy_messages(messages: Vec<Message>) -> Vec<Message> {
+    let out: Vec<Message> = Vec.new()
+    for msg in messages { out.push(copy_message(msg)) }
+    out
+}
+
+priv fn is_pinned_message(msg: Message) -> bool {
+    msg.role == "user" && msg.content.starts_with("<pinned_file")
+}
+
+priv fn is_turn_start(msg: Message) -> bool {
+    if msg.role != "user" { return false }
+    !(msg.content.starts_with("<context_delta>") || msg.content.starts_with("<pinned_file") || msg.content.starts_with("<compaction_summary>"))
+}
+
+priv fn split_segments(messages: Vec<Message>) -> Vec<Vec<u64>> {
+    let segments: Vec<Vec<u64>> = Vec.new()
+    let current: Vec<u64> = Vec.new()
+    for i in 0..messages.len() {
+        let msg = messages[i]
+        if i == 0 && msg.role == "system" { continue }
+        if is_turn_start(copy_message(msg)) && current.len() > 0 {
+            segments.push(current)
+            current = Vec.new()
+        }
+        current.push(i)
+    }
+    if current.len() > 0 { segments.push(current) }
+    segments
+}
+
+priv fn list_has(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn open_pair_indices(messages: Vec<Message>) -> Vec<u64> {
+    let call_ids: Vec<str> = Vec.new()
+    let result_ids: Vec<str> = Vec.new()
+    for msg in messages {
+        if msg.role == "assistant" && msg.tool_calls is .Some(calls) {
+            for call in calls { call_ids.push(call.id.clone()) }
+        }
+        if msg.role == "tool" && msg.tool_call_id is .Some(id) { result_ids.push(id.clone()) }
+    }
+    let pending: Vec<str> = Vec.new()
+    for id in call_ids {
+        if !list_has(result_ids, id) { pending.push(id.clone()) }
+    }
+    let keep: Vec<u64> = Vec.new()
+    if pending.len() == 0 { return keep }
+    let kept_calls: Vec<str> = Vec.new()
+    for i in 0..messages.len() {
+        let msg = messages[i]
+        if msg.role == "assistant" && msg.tool_calls is .Some(calls) {
+            let hit = false
+            for call in calls {
+                if list_has(pending, call.id) { hit = true }
+            }
+            if hit {
+                keep.push(i)
+                for call in calls { kept_calls.push(call.id.clone()) }
+            }
+        }
+    }
+    for i in 0..messages.len() {
+        let msg = messages[i]
+        if msg.role == "tool" && msg.tool_call_id is .Some(id) && list_has(kept_calls, id) { keep.push(i) }
+    }
+    keep
+}
+
+priv fn fallback_summary(dropped: Vec<Message>, previous: Option<str>) -> str {
+    let snippet = ""
+    loop (i: u64 = dropped.len()) {
+        if i == 0 { break }
+        let msg = dropped[i - 1]
+        if msg.role == "assistant" && !msg.content.is_empty() {
+            let cut = if msg.content.len() < 120 { msg.content.len() } else { 120u64 }
+            snippet = msg.content[0..cut].clone().replace("\n", " ").replace("\t", " ")
+            break
+        }
+        continue(i - 1)
+    }
+    let head = if previous is .Some(text) { "${text} " } else { "" }
+    if snippet.is_empty() {
+        "${head}[local summary] compressed ${dropped.len()} messages"
+    } else {
+        "${head}[local summary] compressed ${dropped.len()} messages; last: ${snippet}"
+    }
+}
+
+priv fn summary_request(dropped: Vec<Message>, previous: Option<str>) -> LlmRequest {
+    let obj = std.json.object()
+    obj.push("kind", json_str("summarize"))
+    obj.push("previousSummary", json_opt_str(previous))
+    obj.push("messages", messages_value(copy_messages(dropped)))
+    let request = empty_llm_request()
+    request.messages = copy_messages(dropped)
+    request.request_hash = .Some(hash_value(obj.finish()))
+    request
+}
+
+/// True when the derived payload is over the window, or compaction was forced.
+pub fn Compaction.should_compact(state: Compaction, config: Config, messages: Vec<Message>, force: bool) -> bool {
+    let _ = state
+    if force { return true }
+    let threshold = if config.context_window > config.compaction_margin { config.context_window - config.compaction_margin } else { 0 }
+    estimate_tokens(messages) > threshold
+}
+
+/// Drop older turns, keep pins, open tool pairs, and recent turns, then snapshot.
+pub fn Compaction.compact(mut state: Compaction, config: Config, mut session: SessionLog, mut llm: RetryLlm, messages: Vec<Message>, trigger: str, turn: u64, step: u64, at_turn_boundary: bool, now: str) -> CompactResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } fails { Error } {
+    let recent = if config.recent_turns == 0 { 1 } else { config.recent_turns }
+    let segments = split_segments(copy_messages(messages))
+    let keep = Set.new<u64>()
+    for i in 0..messages.len() {
+        if is_pinned_message(copy_message(messages[i])) { let _ = keep.insert(i) }
+    }
+    let open = open_pair_indices(copy_messages(messages))
+    for id in open { let _ = keep.insert(id) }
+    let start = if segments.len() > recent { segments.len() - recent } else { 0 }
+    for s in start..segments.len() {
+        for idx in segments[s] { let _ = keep.insert(idx) }
+    }
+    let _ = keep.remove(0)
+
+    let dropped: Vec<Message> = Vec.new()
+    let retained: Vec<Message> = Vec.new()
+    let pinned_retained: u64 = 0
+    for i in 0..messages.len() {
+        let msg = copy_message(messages[i])
+        if i == 0 && msg.role == "system" { continue }
+        if keep.contains(i) {
+            if is_pinned_message(copy_message(msg)) { pinned_retained += 1 }
+            retained.push(msg)
+        } else {
+            dropped.push(msg)
+        }
+    }
+    if dropped.len() == 0 {
+        return CompactResult { compacted: false, reason: "nothing_droppable", summary: "", post_messages: Vec.new() }
+    }
+
+    let previous = clone_opt_msg(state.running_summary)
+    let summarized = try { llm.summarize(summary_request(copy_messages(dropped), clone_opt_msg(previous)))? } catch {
+        LlmError { code, message, .. } => fail Error { kind: .Io, code: code.clone(), message: message.clone() },
+    }
+    let summary = if summarized.is_empty() { fallback_summary(copy_messages(dropped), clone_opt_msg(previous)) } else { summarized }
+    state.running_summary = .Some(summary.clone())
+
+    let post: Vec<Message> = Vec.new()
+    if messages.len() > 0 && messages[0].role == "system" { post.push(copy_message(messages[0])) }
+    post.push(Message { role: "user", content: "<compaction_summary>\n${summary}\n</compaction_summary>" })
+    for msg in retained { post.push(copy_message(msg)) }
+
+    let kinds: Vec<std.json.Value> = Vec.new()
+    for msg in dropped { kinds.push(json_str(msg.role)) }
+    let data = std.json.object()
+    data.push("summary", json_str(summary))
+    data.push("runningSummary", json_str(summary))
+    data.push("trigger", json_str(trigger))
+    data.push("turn", json_u64(turn))
+    data.push("step", json_u64(step))
+    data.push("atTurnBoundary", json_bool(at_turn_boundary))
+    data.push("droppedCount", json_u64(dropped.len()))
+    data.push("retainedCount", json_u64(retained.len()))
+    data.push("pinnedRetained", json_u64(pinned_retained))
+    data.push("recentTurnsKept", json_u64(if recent < segments.len() { recent } else { segments.len() }))
+    data.push("preMessagesHash", json_str(payload_fingerprint(copy_messages(messages))))
+    data.push("postMessagesHash", json_str(payload_fingerprint(copy_messages(post))))
+    data.push("postMessages", messages_value(copy_messages(post)))
+    data.push("tokensBefore", json_u64(estimate_tokens(copy_messages(messages))))
+    data.push("tokensAfter", json_u64(estimate_tokens(copy_messages(post))))
+    data.push("droppedMessageKinds", json_list(kinds))
+    let _ = session.append("compaction", data.finish(), now)?
+    CompactResult { compacted: true, reason: "compacted", summary, post_messages: post }
+}
+
+pub fn Compaction.from_session(session: SessionLog) -> Compaction {
+    let summary: Option<str> = if session.last_of_type("compaction") is .Some(event) {
+        json_field_str(json_field(event, "data") ?? .Null, "runningSummary")
+    } else {
+        .None
+    }
+    Compaction { running_summary: summary }
+}

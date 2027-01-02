@@ -1,0 +1,769 @@
+namespace clh
+
+pub const TRUNCATED_HINT: str = "raise --max-read-bytes (or environment-local.readTextMaxBytes) so the full file can be read"
+
+/// Stored tool outcome with a stable machine code. Distinct from `Error`, which is raised.
+pub struct ToolProblem {
+    pub code: str
+    pub message: str
+}
+
+pub struct VendorRow {
+    pub vendor: str
+    pub files: u64
+    pub bytes: u64
+    pub extensions: Map<str, u64>
+}
+
+pub struct VendorsResult {
+    pub vendors: Vec<VendorRow>
+    pub total_files: u64
+    pub total_bytes: u64
+}
+
+pub struct ListFile {
+    pub path: str
+    pub vendor: str
+    pub name: str
+    pub ext: str
+    pub bytes: u64
+    pub truncated: bool
+    pub lines: u64
+}
+
+pub struct ListResult {
+    pub total: u64
+    pub offset: u64
+    pub limit: u64
+    pub count: u64
+    pub truncated: bool
+    pub truncated_files: Vec<str>
+    pub files: Vec<ListFile>
+}
+
+pub struct ShowResult {
+    pub path: str
+    pub vendor: str
+    pub ext: str
+    pub bytes: u64
+    pub truncated: bool
+    pub content: str
+    pub start_line: Option<u64>
+    pub end_line: Option<u64>
+    pub total_lines: Option<u64>
+    pub lines: Option<u64>
+}
+
+pub struct SearchMatch {
+    pub path: str
+    pub vendor: str
+    pub line: u64
+    pub text: str
+}
+
+pub struct SearchResult {
+    pub pattern: str
+    pub files_scanned: u64
+    pub count: u64
+    pub truncated: bool
+    pub read_truncated: bool
+    pub truncated_files: Vec<str>
+    pub matches: Vec<SearchMatch>
+}
+
+pub struct AnalyzeResult {
+    pub path: str
+    pub vendor: str
+    pub ext: str
+    pub truncated: bool
+    pub analysis: TextAnalyze
+}
+
+pub struct ToolDefsFileResult {
+    pub path: str
+    pub vendor: str
+    pub truncated: bool
+    pub count: u64
+    pub tools: Vec<ToolDefInfo>
+    pub invoke_refs: u64
+}
+
+pub struct ToolDefsPerFile {
+    pub path: str
+    pub count: u64
+    pub names: Vec<str>
+}
+
+pub struct ToolDefsVendorResult {
+    pub vendor: str
+    pub files_scanned: u64
+    pub truncated: bool
+    pub truncated_files: Vec<str>
+    pub files_with_tools: u64
+    pub unique_tool_count: u64
+    pub unique_tool_names: Vec<str>
+    pub per_file: Vec<ToolDefsPerFile>
+}
+
+pub struct CompareResult {
+    pub a: str
+    pub b: str
+    pub truncated: bool
+    pub truncated_files: Vec<str>
+    pub compare: TextCompare
+}
+
+pub struct SimilarityResult {
+    pub paths: Vec<str>
+    pub truncated: bool
+    pub truncated_files: Vec<str>
+    pub similarity: PairwiseSimilarity
+}
+
+pub struct SecretHit {
+    pub path: str
+    pub vendor: str
+    pub r#type: str
+    pub sample: str
+}
+
+pub struct SecretsResult {
+    pub files_scanned: u64
+    pub counts_by_type: Map<str, u64>
+    pub count: u64
+    pub truncated: bool
+    pub read_truncated: bool
+    pub truncated_files: Vec<str>
+    pub findings: Vec<SecretHit>
+}
+
+pub struct ManifestResult {
+    pub ok: bool
+    pub manifest_hash: str
+    pub file_count: u64
+    pub total_bytes: u64
+    pub by_vendor: Map<str, u64>
+    pub files: Option<Vec<ManifestFileEntry>>
+    pub verification: Option<ManifestVerification>
+    pub truncated: bool
+    pub truncated_files: Vec<str>
+    pub error: Option<ToolProblem>
+}
+
+pub struct GateChecks {
+    pub manifest: Option<ManifestVerification>
+    pub vendors_required: Option<Vec<str>>
+    pub vendors_missing: Option<Vec<str>>
+    pub empty_files: Option<Vec<str>>
+    pub truncated_files: Option<Vec<str>>
+}
+
+pub struct GateResult {
+    pub ok: bool
+    pub file_count: u64
+    pub checks: GateChecks
+    pub problems: Vec<str>
+    pub error: Option<ToolProblem>
+}
+
+pub struct ExportResult {
+    pub ok: bool
+    pub path: str
+    pub bytes: u64
+    pub file_count: u64
+    pub manifest_hash: str
+    pub truncated: bool
+    pub truncated_files: Vec<str>
+    pub error: Option<ToolProblem>
+}
+
+pub struct CorpusRead {
+    pub path: str
+    pub vendor: str
+    pub name: str
+    pub ext: str
+    pub text: str
+    pub bytes: u64
+    pub truncated: bool
+}
+
+priv fn map_analysis_error() -> Error {
+    malformed("corpus analysis failed")
+}
+
+priv fn corpus_files(ws: Workspace) -> Vec<CorpusPath> needs { std.sys.Fs } fails { Error } {
+    split_corpus_paths(ws.glob_files()?)
+}
+
+priv fn require_corpus_path(rel: str) -> CorpusPath fails { Error } {
+    parse_corpus_path(rel) ?? fail invalid_args("not a CL4R1T4S corpus file (expected <VENDOR>/<file> without ignored segments): ${rel}")
+}
+
+priv fn read_corpus_file(ws: Workspace, rel: str) -> CorpusRead needs { std.sys.Fs } fails { Error } {
+    let parsed = require_corpus_path(rel)?
+    let file = ws.read(parsed.path)?
+    CorpusRead {
+        path: parsed.path,
+        vendor: parsed.vendor,
+        name: parsed.name,
+        ext: parsed.ext,
+        text: file.content,
+        bytes: file.bytes,
+        truncated: file.truncated,
+    }
+}
+
+priv fn copy_paths(entries: Vec<CorpusPath>) -> Vec<CorpusPath> {
+    let out: Vec<CorpusPath> = Vec.new()
+    for e in entries { out.push(copy_corpus_path(e)) }
+    out
+}
+
+priv fn filter_vendor(entries: Vec<CorpusPath>, vendor: Option<str>) -> Vec<CorpusPath> {
+    if vendor is .None { return copy_paths(entries) }
+    let wanted = std.text.ascii_lower_str((vendor ?? "").trim())
+    let out: Vec<CorpusPath> = Vec.new()
+    for e in entries {
+        if std.text.ascii_lower_str(e.vendor) == wanted { out.push(copy_corpus_path(e)) }
+    }
+    out
+}
+
+priv fn copy_corpus_path(e: CorpusPath) -> CorpusPath {
+    CorpusPath { path: e.path.clone(), vendor: e.vendor.clone(), name: e.name.clone(), ext: e.ext.clone() }
+}
+
+priv fn truncated_error(files: Vec<str>) -> ToolProblem {
+    let example = files.get_cloned(0) ?? ""
+    ToolProblem {
+        code: "CL_READ_TRUNCATED",
+        message: "read cap truncated ${files.len()} file(s) (e.g. ${example}); ${TRUNCATED_HINT}",
+    }
+}
+
+priv fn copy_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for s in items { out.push(s.clone()) }
+    out
+}
+
+pub fn cl_vendors(ws: Workspace) -> VendorsResult needs { std.sys.Fs } fails { Error } {
+    let files = corpus_files(ws)?
+    let vendors: Map<str, VendorRow> = Map.new()
+    for f in files {
+        let st = ws.stat(f.path)?
+        let key = f.vendor.clone()
+        if vendors.lookup(key) is .Some(row) {
+            let extensions = copy_ext_map(row.extensions)
+            extensions.insert(f.ext.clone(), (extensions.lookup(f.ext) ?? 0u64) + 1)
+            vendors.insert(key, VendorRow {
+                vendor: row.vendor.clone(),
+                files: row.files + 1,
+                bytes: row.bytes + st.size,
+                extensions,
+            })
+        } else {
+            let extensions: Map<str, u64> = Map.new()
+            extensions.insert(f.ext.clone(), 1u64)
+            vendors.insert(key, VendorRow { vendor: f.vendor.clone(), files: 1u64, bytes: st.size, extensions })
+        }
+    }
+    let list: Vec<VendorRow> = Vec.new()
+    for k in vendors.keys_view() {
+        if vendors.lookup(k) is .Some(row) {
+            list.push(VendorRow {
+                vendor: row.vendor.clone(),
+                files: row.files,
+                bytes: row.bytes,
+                extensions: copy_ext_map(row.extensions),
+            })
+        }
+    }
+    list.sort_by(|a: VendorRow, b: VendorRow| -> Ordering {
+        if a.vendor < b.vendor { Ordering.Less } else if a.vendor > b.vendor { Ordering.Greater } else { Ordering.Equal }
+    })
+    let total_bytes: u64 = 0
+    for v in list { total_bytes += v.bytes }
+    VendorsResult { vendors: list, total_files: files.len(), total_bytes }
+}
+
+priv fn copy_ext_map(src: Map<str, u64>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for k in src.keys_view() { out.insert(k.clone(), src.lookup(k) ?? 0u64) }
+    out
+}
+
+pub fn cl_list(ws: Workspace, vendor: Option<str>, ext: Option<str>, query: Option<str>, limit: u64, offset: u64) -> ListResult needs { std.sys.Fs } fails { Error } {
+    let cap = if limit == 0 { 100u64 } else { limit }
+    let files0 = filter_vendor(corpus_files(ws)?, vendor)
+    let files1: Vec<CorpusPath> = Vec.new()
+    if ext is .Some(want_raw) {
+        let want = std.text.ascii_lower_str(want_raw)
+        for f in files0 {
+            if want == "(none)" {
+                if f.ext == "(none)" { files1.push(copy_corpus_path(f)) }
+            } else if f.ext == want {
+                files1.push(copy_corpus_path(f))
+            }
+        }
+    } else {
+        for f in files0 { files1.push(copy_corpus_path(f)) }
+    }
+    let files: Vec<CorpusPath> = Vec.new()
+    if query is .Some(qraw) {
+        let q = std.text.ascii_lower_str(qraw)
+        for f in files1 {
+            if std.text.ascii_lower_str(f.path).contains(q) { files.push(copy_corpus_path(f)) }
+        }
+    } else {
+        for f in files1 { files.push(copy_corpus_path(f)) }
+    }
+    let total = files.len()
+    let page: Vec<ListFile> = Vec.new()
+    let truncated_files: Vec<str> = Vec.new()
+    let end = std.num.min(offset + cap, total)
+    for i in offset..end {
+        let f = files[i]
+        let file = ws.read(f.path)?
+        if file.truncated { truncated_files.push(f.path.clone()) }
+        page.push(ListFile {
+            path: f.path.clone(),
+            vendor: f.vendor.clone(),
+            name: f.name.clone(),
+            ext: f.ext.clone(),
+            bytes: file.bytes,
+            truncated: file.truncated,
+            lines: split_lines(file.content).len(),
+        })
+    }
+    ListResult {
+        total,
+        offset,
+        limit: cap,
+        count: page.len(),
+        truncated: truncated_files.len() > 0,
+        truncated_files,
+        files: page,
+    }
+}
+
+pub fn cl_show(ws: Workspace, path: str, start_line: Option<u64>, end_line: Option<u64>) -> ShowResult needs { std.sys.Fs } fails { Error } {
+    let parsed = require_corpus_path(path)?
+    let file = ws.read(parsed.path, start_line, end_line)?
+    if file.total_lines is .Some(total) {
+        ShowResult {
+            path: parsed.path,
+            vendor: parsed.vendor,
+            ext: parsed.ext,
+            bytes: file.bytes,
+            truncated: file.truncated,
+            content: file.content,
+            start_line: file.start_line,
+            end_line: file.end_line,
+            total_lines: .Some(total),
+            lines: .None,
+        }
+    } else {
+        ShowResult {
+            path: parsed.path,
+            vendor: parsed.vendor,
+            ext: parsed.ext,
+            bytes: file.bytes,
+            truncated: file.truncated,
+            content: file.content.clone(),
+            start_line: .None,
+            end_line: .None,
+            total_lines: .None,
+            lines: .Some(split_lines(file.content).len()),
+        }
+    }
+}
+
+pub struct SearchOptions {
+    pub vendor: Option<str> = .None
+    pub regex: bool = false
+    pub case_sensitive: bool = true
+    pub max_matches: u64 = 100u64
+}
+
+priv fn line_matches(line: str, pattern: str, options: SearchOptions, compiled: Option<regex.Matcher>) -> bool {
+    if options.regex {
+        if compiled is .Some(m) { return regex.is_match(m, line) }
+        return false
+    }
+    if options.case_sensitive { return line.contains(pattern) }
+    std.text.ascii_lower_str(line).contains(std.text.ascii_lower_str(pattern))
+}
+
+pub fn cl_search(ws: Workspace, pattern: str, options: SearchOptions) -> SearchResult needs { std.sys.Fs } fails { Error } {
+    if pattern.is_empty() { fail invalid_args("pattern must be a non-empty string") }
+    let compiled: Option<regex.Matcher> = if options.regex {
+        let opts_pat = if options.case_sensitive { pattern.clone() } else { "(?i)${pattern}" }
+        let m = try { regex.Matcher.compile(opts_pat, regex.CompileOptions {})? } catch { regex.Refused { .. } => fail invalid_args("invalid regular expression: ${pattern}") }
+        .Some(m)
+    } else {
+        .None
+    }
+    let cap = if options.max_matches == 0 { 100u64 } else { std.num.min(options.max_matches, 500u64) }
+    let files = filter_vendor(corpus_files(ws)?, options.vendor)
+    let matches: Vec<SearchMatch> = Vec.new()
+    let truncated_files: Vec<str> = Vec.new()
+    let truncated = false
+    for f in files {
+        let file = ws.read(f.path)?
+        if file.truncated { truncated_files.push(f.path.clone()) }
+        let lines = split_lines(file.content)
+        for i in 0..lines.len() {
+            if line_matches(lines[i], pattern, options, compiled) {
+                if matches.len() >= cap {
+                    truncated = true
+                    break
+                }
+                let text = if lines[i].len() > 300 { "${lines[i][0..300]}…" } else { lines[i].clone() }
+                matches.push(SearchMatch { path: f.path.clone(), vendor: f.vendor.clone(), line: i + 1, text })
+            }
+        }
+        if truncated { break }
+    }
+    SearchResult {
+        pattern: pattern.clone(),
+        files_scanned: files.len(),
+        count: matches.len(),
+        truncated,
+        read_truncated: truncated_files.len() > 0,
+        truncated_files,
+        matches,
+    }
+}
+
+pub fn cl_analyze(ws: Workspace, path: str) -> AnalyzeResult needs { std.sys.Fs } fails { Error } {
+    let file = read_corpus_file(ws, path)?
+    let analysis = try { analyze_text(file.text)? } catch {
+        regex.Refused { .. } => fail map_analysis_error(),
+        std.Malformed { .. } => fail map_analysis_error(),
+        std.json.Bad { .. } => fail map_analysis_error(),
+    }
+    AnalyzeResult { path: file.path, vendor: file.vendor, ext: file.ext, truncated: file.truncated, analysis }
+}
+
+pub fn cl_tool_defs_path(ws: Workspace, path: str, max_tools: u64) -> ToolDefsFileResult needs { std.sys.Fs } fails { Error } {
+    let file = read_corpus_file(ws, path)?
+    let info = try { extract_tool_defs(file.text)? } catch { std.json.Bad { .. } => fail json_error("tool definition scan failed") }
+    let cap = if max_tools == 0 { 100u64 } else { max_tools }
+    let tools: Vec<ToolDefInfo> = Vec.new()
+    for t in info.tools {
+        if tools.len() >= cap { break }
+        tools.push(ToolDefInfo { name: t.name.clone(), description_chars: t.description_chars, has_parameters: t.has_parameters })
+    }
+    ToolDefsFileResult {
+        path: file.path,
+        vendor: file.vendor,
+        truncated: file.truncated,
+        count: info.tools.len(),
+        tools,
+        invoke_refs: info.invoke_refs,
+    }
+}
+
+pub fn cl_tool_defs_vendor(ws: Workspace, vendor: str, max_tools: u64) -> ToolDefsVendorResult needs { std.sys.Fs } fails { Error } {
+    let files = filter_vendor(corpus_files(ws)?, Option.Some(vendor.clone()))
+    if files.len() == 0 { fail invalid_args("no corpus files for vendor ${vendor}") }
+    let unique = Set.new<str>()
+    let per_file: Vec<ToolDefsPerFile> = Vec.new()
+    let truncated_files: Vec<str> = Vec.new()
+    for f in files {
+        let file = ws.read(f.path)?
+        if file.truncated { truncated_files.push(f.path.clone()) }
+        let info = try { extract_tool_defs(file.content)? } catch { std.json.Bad { .. } => fail json_error("tool definition scan failed") }
+        for n in info.names { unique.insert(n.clone()) }
+        if info.tools.len() > 0 {
+            let names: Vec<str> = Vec.new()
+            for n in info.names {
+                if names.len() >= 50 { break }
+                names.push(n.clone())
+            }
+            per_file.push(ToolDefsPerFile { path: f.path.clone(), count: info.tools.len(), names })
+        }
+    }
+    let cap = if max_tools == 0 { 100u64 } else { max_tools }
+    let unique_names: Vec<str> = Vec.new()
+    for n in unique.items_view() { unique_names.push(n.clone()) }
+    unique_names.sort()
+    let shown: Vec<str> = Vec.new()
+    for n in unique_names {
+        if shown.len() >= cap { break }
+        shown.push(n.clone())
+    }
+    ToolDefsVendorResult {
+        vendor: vendor.clone(),
+        files_scanned: files.len(),
+        truncated: truncated_files.len() > 0,
+        truncated_files,
+        files_with_tools: per_file.len(),
+        unique_tool_count: unique.len(),
+        unique_tool_names: shown,
+        per_file,
+    }
+}
+
+pub fn cl_compare(ws: Workspace, a: str, b: str) -> CompareResult needs { std.sys.Fs } fails { Error } {
+    let fa = read_corpus_file(ws, a)?
+    let fb = read_corpus_file(ws, b)?
+    let truncated_files: Vec<str> = Vec.new()
+    if fa.truncated { truncated_files.push(fa.path.clone()) }
+    if fb.truncated { truncated_files.push(fb.path.clone()) }
+    CompareResult {
+        a: fa.path,
+        b: fb.path,
+        truncated: truncated_files.len() > 0,
+        truncated_files,
+        compare: compare_texts_default(fa.text, fb.text),
+    }
+}
+
+pub fn cl_similarity(ws: Workspace, paths: Vec<str>) -> SimilarityResult needs { std.sys.Fs } fails { Error } {
+    if paths.len() < 2 { fail invalid_args("cl_similarity needs at least two paths") }
+    let texts: Map<str, str> = Map.new()
+    let truncated_files: Vec<str> = Vec.new()
+    let ordered: Vec<str> = Vec.new()
+    for p in paths {
+        let file = read_corpus_file(ws, p)?
+        if file.truncated { truncated_files.push(file.path.clone()) }
+        texts.insert(file.path.clone(), file.text)
+        ordered.push(file.path)
+    }
+    SimilarityResult {
+        paths: ordered,
+        truncated: truncated_files.len() > 0,
+        truncated_files,
+        similarity: pairwise_similarity(texts),
+    }
+}
+
+pub fn cl_secrets(ws: Workspace, vendor: Option<str>, max_findings: u64) -> SecretsResult needs { std.sys.Fs } fails { Error } {
+    let cap = if max_findings == 0 { 100u64 } else { max_findings }
+    let files = filter_vendor(corpus_files(ws)?, vendor)
+    let findings: Vec<SecretHit> = Vec.new()
+    let counts_by_type: Map<str, u64> = Map.new()
+    let truncated_files: Vec<str> = Vec.new()
+    let truncated = false
+    for f in files {
+        let file = ws.read(f.path)?
+        if file.truncated { truncated_files.push(f.path.clone()) }
+        let result = try { scan_secrets_limited(file.content, 50u64)? } catch {
+            regex.Refused { .. } => fail regex_error("secret scan failed"),
+            std.Malformed { .. } => fail malformed("secret scan failed"),
+        }
+        for finding in result.findings {
+            counts_by_type.insert(finding.r#type.clone(), (counts_by_type.lookup(finding.r#type) ?? 0u64) + finding.count)
+            for sample in finding.samples {
+                if findings.len() >= cap {
+                    truncated = true
+                    break
+                }
+                findings.push(SecretHit {
+                    path: f.path.clone(),
+                    vendor: f.vendor.clone(),
+                    r#type: finding.r#type.clone(),
+                    sample: sample.clone(),
+                })
+            }
+        }
+        if truncated { break }
+    }
+    SecretsResult {
+        files_scanned: files.len(),
+        counts_by_type,
+        count: findings.len(),
+        truncated,
+        read_truncated: truncated_files.len() > 0,
+        truncated_files,
+        findings,
+    }
+}
+
+priv fn read_corpus_files(ws: Workspace, entries: Vec<CorpusPath>) -> Vec<CorpusRead> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<CorpusRead> = Vec.new()
+    for f in entries {
+        let file = ws.read(f.path)?
+        out.push(CorpusRead {
+            path: f.path.clone(),
+            vendor: f.vendor.clone(),
+            name: f.name.clone(),
+            ext: f.ext.clone(),
+            text: file.content,
+            bytes: file.bytes,
+            truncated: file.truncated,
+        })
+    }
+    out
+}
+
+priv fn manifest_inputs(reads: Vec<CorpusRead>) -> Vec<ManifestFileInput> {
+    let out: Vec<ManifestFileInput> = Vec.new()
+    for r in reads {
+        out.push(ManifestFileInput { path: r.path.clone(), vendor: r.vendor.clone(), text: r.text.clone() })
+    }
+    out
+}
+
+priv fn truncated_of(reads: Vec<CorpusRead>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for r in reads {
+        if r.truncated { out.push(r.path.clone()) }
+    }
+    out
+}
+
+priv fn read_manifest_json(ws: Workspace, rel: str) -> CorpusManifest needs { std.sys.Fs } fails { Error } {
+    let file = try { ws.read(rel)? } catch {
+        Error { kind: .NotFound, message } => fail invalid_args("cannot read manifest ${rel}: ${message}"),
+        _ => ?,
+    }
+    try { std.json.decode<CorpusManifest>(file.content)? } catch { std.json.Bad { .. } => fail invalid_args("${rel} is not valid JSON") }
+}
+
+pub fn cl_manifest(ws: Workspace, against: Option<str>, include_files: bool) -> ManifestResult needs { std.sys.Fs } fails { Error } {
+    let entries = corpus_files(ws)?
+    let reads = read_corpus_files(ws, entries)?
+    let truncated_files = truncated_of(reads)
+    let current = try { build_manifest(manifest_inputs(reads))? } catch { std.Malformed { .. } => fail malformed("manifest hash failed") }
+    let read_ok = truncated_files.len() == 0
+    let trunc_err: Option<ToolProblem> = if read_ok { .None } else { .Some(truncated_error(copy_strings(truncated_files))) }
+    if against is .Some(path) {
+        let prior = read_manifest_json(ws, path)?
+        let verification = verify_manifest(prior, current)
+        let ok = read_ok && verification.ok
+        let error: Option<ToolProblem> = if !read_ok {
+            trunc_err
+        } else if !verification.ok {
+            .Some(ToolProblem { code: "CL_MANIFEST_MISMATCH", message: "corpus differs from ${path}" })
+        } else {
+            .None
+        }
+        return ManifestResult {
+            ok,
+            manifest_hash: current.manifest_hash,
+            file_count: current.file_count,
+            total_bytes: current.total_bytes,
+            by_vendor: current.by_vendor,
+            files: .None,
+            verification: .Some(verification),
+            truncated: !read_ok,
+            truncated_files,
+            error,
+        }
+    }
+    ManifestResult {
+        ok: read_ok,
+        manifest_hash: current.manifest_hash.clone(),
+        file_count: current.file_count,
+        total_bytes: current.total_bytes,
+        by_vendor: current.by_vendor,
+        files: if include_files { Option.Some(current.files) } else { Option.None },
+        verification: .None,
+        truncated: !read_ok,
+        truncated_files,
+        error: trunc_err,
+    }
+}
+
+pub fn cl_gate(ws: Workspace, manifest: Option<str>, vendors: Option<Vec<str>>, allow_empty: bool) -> GateResult needs { std.sys.Fs } fails { Error } {
+    let entries = corpus_files(ws)?
+    let problems: Vec<str> = Vec.new()
+    let truncated_files: Vec<str> = Vec.new()
+    let manifest_check: Option<ManifestVerification> = .None
+    let vendors_required: Option<Vec<str>> = .None
+    let vendors_missing: Option<Vec<str>> = .None
+    let empty_files: Option<Vec<str>> = .None
+    if manifest is .Some(path) {
+        let prior = read_manifest_json(ws, path)?
+        let reads = read_corpus_files(ws, entries)?
+        for p in truncated_of(reads) { truncated_files.push(p.clone()) }
+        let current = try { build_manifest(manifest_inputs(reads))? } catch { std.Malformed { .. } => fail malformed("manifest hash failed") }
+        let verification = verify_manifest(prior, current)
+        if !verification.ok {
+            problems.push("manifest mismatch ${path}: added=${verification.added.len()} removed=${verification.removed.len()} changed=${verification.changed.len()} hashMatches=${verification.hash_matches}")
+        }
+        manifest_check = .Some(verification)
+    }
+    if vendors is .Some(required) {
+        let present = Set.new<str>()
+        for e in entries { present.insert(e.vendor.clone()) }
+        let missing: Vec<str> = Vec.new()
+        for v in required {
+            if !present.contains(v) { missing.push(v.clone()) }
+        }
+        if missing.len() > 0 { problems.push("missing required vendors: ${std.text.join(missing, ", ")}") }
+        vendors_required = .Some(copy_strings(required))
+        vendors_missing = .Some(missing)
+    }
+    if !allow_empty {
+        let empty: Vec<str> = Vec.new()
+        for f in entries {
+            let file = ws.read(f.path)?
+            if file.truncated { truncated_files.push(f.path.clone()) }
+            if file.content.trim().is_empty() { empty.push(f.path.clone()) }
+        }
+        if empty.len() > 0 {
+            let shown: Vec<str> = Vec.new()
+            for p in empty {
+                if shown.len() >= 5 { break }
+                shown.push(p.clone())
+            }
+            problems.push("empty corpus files: ${std.text.join(shown, ", ")}")
+        }
+        empty_files = .Some(empty)
+    }
+    let truncated_check: Option<Vec<str>> = .None
+    if truncated_files.len() > 0 {
+        let unique = Set.new<str>()
+        let ordered: Vec<str> = Vec.new()
+        for p in truncated_files {
+            if unique.insert(p.clone()) { ordered.push(p.clone()) }
+        }
+        let shown: Vec<str> = Vec.new()
+        for p in ordered {
+            if shown.len() >= 5 { break }
+            shown.push(p.clone())
+        }
+        let suffix = if ordered.len() > 5 { ", …" } else { "" }
+        problems.push("truncated corpus reads (${std.text.join(shown, ", ")}${suffix}); ${TRUNCATED_HINT}")
+        truncated_check = .Some(ordered)
+    }
+    let ok = problems.len() == 0
+    let error: Option<ToolProblem> = if ok { .None } else { .Some(ToolProblem { code: "CL_GATE_FAILED", message: std.text.join(problems, " | ") }) }
+    GateResult {
+        ok,
+        file_count: entries.len(),
+        checks: GateChecks {
+            manifest: manifest_check,
+            vendors_required,
+            vendors_missing,
+            empty_files,
+            truncated_files: truncated_check,
+        },
+        problems,
+        error,
+    }
+}
+
+pub fn cl_export(ws: Workspace, path: str) -> ExportResult needs { std.sys.Fs } fails { Error } {
+    let entries = corpus_files(ws)?
+    let reads = read_corpus_files(ws, entries)?
+    let truncated_files = truncated_of(reads)
+    let manifest = try { build_manifest(manifest_inputs(reads))? } catch { std.Malformed { .. } => fail malformed("manifest hash failed") }
+    let text = "${std.json.encode_pretty(manifest)}\n"
+    let written = ws.write(path, text)?
+    let truncated = truncated_files.len() > 0
+    ExportResult {
+        ok: !truncated,
+        path: written.path,
+        bytes: written.bytes,
+        file_count: manifest.file_count,
+        manifest_hash: manifest.manifest_hash,
+        truncated,
+        truncated_files: copy_strings(truncated_files),
+        error: if truncated { Option.Some(truncated_error(truncated_files)) } else { Option.None },
+    }
+}

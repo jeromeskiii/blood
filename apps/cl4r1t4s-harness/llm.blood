@@ -1,0 +1,685 @@
+namespace clh
+
+pub const LLM_RATE_LIMIT: str = "LLM_RATE_LIMIT"
+pub const LLM_SERVER: str = "LLM_SERVER_ERROR"
+pub const LLM_AUTH: str = "LLM_AUTH_ERROR"
+pub const LLM_CONTEXT_OVERFLOW: str = "LLM_CONTEXT_OVERFLOW"
+pub const LLM_STREAM_DROP: str = "LLM_STREAM_DROP"
+pub const LLM_STREAM_DROP_AFTER_TOOL_USE: str = "LLM_STREAM_DROP_AFTER_TOOL_USE"
+pub const LLM_ABORTED: str = "LLM_ABORTED"
+pub const LLM_INVALID_REQUEST: str = "LLM_INVALID_REQUEST"
+pub const FIXTURE_DERIVATION_MISMATCH: str = "FIXTURE_DERIVATION_MISMATCH"
+pub const FIXTURE_TEMPLATE_MISMATCH: str = "FIXTURE_TEMPLATE_MISMATCH"
+pub const FIXTURE_EXHAUSTED: str = "FIXTURE_EXHAUSTED"
+pub const FIXTURE_VERSION: u64 = 1
+pub const ANTHROPIC_VERSION: str = "2026-10-21"
+
+/// Typed LLM failure: machine code, optional HTTP status, and retry hint.
+pub struct LlmError {
+    pub code: str
+    pub message: str
+    pub status: Option<u64> = .None
+    pub retry_after_ms: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum LlmCategory {
+    Retryable,
+    Repair,
+    Fatal,
+}
+
+pub struct LlmClass {
+    pub category: LlmCategory
+    pub code: str
+    pub reason: str
+}
+
+@derive(Copy)
+pub struct LlmUsage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_write_tokens: u64
+}
+
+pub struct LlmFinishError {
+    pub code: str
+    pub message: str
+    pub category: str
+    pub original_code: str
+}
+
+pub enum LlmEvent {
+    TextDelta { text: str },
+    ToolCallDelta { index: u64, id: Option<str>, name: Option<str>, args_raw_delta: Option<str>, args_raw: Option<str> },
+    Usage { usage: LlmUsage },
+    AssistantBlocks { blocks: Vec<std.json.Value> },
+    Finish { reason: str, error: Option<LlmFinishError> },
+}
+
+pub struct LlmOutcome {
+    pub events: Vec<LlmEvent>
+    pub error: Option<LlmError>
+}
+
+pub struct CollectedCall {
+    pub id: str
+    pub name: str
+    pub args_raw: str
+}
+
+pub struct Collected {
+    pub text: str
+    pub tool_calls: Vec<CollectedCall>
+    pub usage: Option<LlmUsage>
+    pub finish_reason: str
+    pub error: Option<LlmFinishError>
+    pub assistant_blocks: Option<Vec<std.json.Value>>
+}
+
+pub struct LlmTool {
+    pub name: str
+    pub description: str
+    pub parameters: std.json.Value
+}
+
+pub struct CacheBreakpoint {
+    pub kind: str
+    pub ttl: str
+}
+
+pub struct LlmRequest {
+    pub messages: Vec<Message>
+    pub tools: Vec<LlmTool>
+    pub cache_breakpoints: Vec<CacheBreakpoint>
+    pub request_hash: Option<str> = .None
+    pub payload_hash: Option<str> = .None
+    pub model: Option<str> = .None
+    pub max_tokens: Option<u64> = .None
+    pub aborted: bool = false
+}
+
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct HttpCall {
+    pub url: str
+    pub method: str
+    pub headers: Vec<HttpHeader>
+    pub body: str
+}
+
+pub struct HttpReply {
+    pub status: u64
+    pub body: str
+}
+
+/// Injected HTTP seam. Tests push canned replies; live adapters set `live` and POST through `http.Client`.
+pub struct ScriptedHttp {
+    pub replies: Vec<HttpReply>
+    pub calls: Vec<HttpCall>
+    pub cursor: u64
+    pub network_error: Option<str> = .None
+}
+
+pub enum LlmInner {
+    Mock(MockLlm),
+    Replay(ReplayLlm),
+    OpenAi(OpenAiLlm),
+    Anthropic(AnthropicLlm),
+}
+
+pub fn llm_error(code: str, message: str) -> LlmError {
+    LlmError { code: code.clone(), message: message.clone(), status: .None, retry_after_ms: .None }
+}
+
+pub fn llm_status(code: str, message: str, status: u64) -> LlmError {
+    LlmError { code: code.clone(), message: message.clone(), status: .Some(status), retry_after_ms: .None }
+}
+
+pub fn classify_llm_error(err: LlmError) -> LlmClass {
+    if err.code == LLM_RATE_LIMIT {
+        return LlmClass { category: .Retryable, code: err.code.clone(), reason: "rate_limit" }
+    }
+    if err.code == LLM_SERVER {
+        return LlmClass { category: .Retryable, code: err.code.clone(), reason: "server_error" }
+    }
+    if err.code == LLM_STREAM_DROP {
+        return LlmClass { category: .Retryable, code: err.code.clone(), reason: "stream_drop_before_tool_use" }
+    }
+    if err.code == LLM_STREAM_DROP_AFTER_TOOL_USE {
+        return LlmClass { category: .Repair, code: err.code.clone(), reason: "stream_drop_after_tool_use" }
+    }
+    if err.code == LLM_AUTH {
+        return LlmClass { category: .Fatal, code: err.code.clone(), reason: "auth_failure" }
+    }
+    if err.code == LLM_CONTEXT_OVERFLOW {
+        return LlmClass { category: .Fatal, code: err.code.clone(), reason: "context_overflow" }
+    }
+    if err.code == LLM_ABORTED {
+        return LlmClass { category: .Fatal, code: err.code.clone(), reason: "aborted" }
+    }
+    LlmClass { category: .Fatal, code: err.code.clone(), reason: "fatal" }
+}
+
+pub fn empty_llm_request() -> LlmRequest {
+    LlmRequest {
+        messages: Vec.new(),
+        tools: Vec.new(),
+        cache_breakpoints: Vec.new(),
+        request_hash: .None,
+        payload_hash: .None,
+        model: .None,
+        max_tokens: .None,
+        aborted: false,
+    }
+}
+
+pub fn cache_breakpoints() -> Vec<CacheBreakpoint> {
+    let out: Vec<CacheBreakpoint> = Vec.new()
+    out.push(CacheBreakpoint { kind: "system", ttl: "1h" })
+    out.push(CacheBreakpoint { kind: "tools", ttl: "1h" })
+    out
+}
+
+pub fn ScriptedHttp.new(move replies: Vec<HttpReply>) -> ScriptedHttp {
+    ScriptedHttp { replies, calls: Vec.new(), cursor: 0, network_error: .None }
+}
+
+pub fn ScriptedHttp.post(mut http: ScriptedHttp, url: str, move headers: Vec<HttpHeader>, body: str) -> HttpReply fails { LlmError } {
+    http.calls.push(HttpCall { url: url.clone(), method: "POST", headers, body: body.clone() })
+    if http.network_error is .Some(message) {
+        fail llm_error(LLM_STREAM_DROP, "network error: ${message}")
+    }
+    if http.cursor >= http.replies.len() {
+        fail llm_error(LLM_STREAM_DROP, "scripted HTTP has no reply left")
+    }
+    let reply = http.replies[http.cursor]
+    http.cursor += 1
+    HttpReply { status: reply.status, body: reply.body.clone() }
+}
+
+pub fn http_header(call: HttpCall, name: str) -> Option<str> {
+    for header in call.headers {
+        if header.name == name { return .Some(header.value.clone()) }
+    }
+    .None
+}
+
+pub fn header(name: str, value: str) -> HttpHeader {
+    HttpHeader { name: name.clone(), value: value.clone() }
+}
+
+priv fn clone_opt_text(value: Option<str>) -> Option<str> {
+    if value is .Some(text) { .Some(text.clone()) } else { .None }
+}
+
+priv fn clone_finish_error(value: Option<LlmFinishError>) -> Option<LlmFinishError> {
+    if value is .Some(err) {
+        .Some(LlmFinishError {
+            code: err.code.clone(),
+            message: err.message.clone(),
+            category: err.category.clone(),
+            original_code: err.original_code.clone(),
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn clone_usage(usage: LlmUsage) -> LlmUsage {
+    LlmUsage {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+    }
+}
+
+pub fn clone_event(ev: LlmEvent) -> LlmEvent {
+    match ev {
+        .TextDelta { text } => .TextDelta { text: text.clone() },
+        .ToolCallDelta { index, id, name, args_raw_delta, args_raw } => .ToolCallDelta {
+            index,
+            id: clone_opt_text(id),
+            name: clone_opt_text(name),
+            args_raw_delta: clone_opt_text(args_raw_delta),
+            args_raw: clone_opt_text(args_raw),
+        },
+        .Usage { usage } => .Usage { usage: clone_usage(usage) },
+        .AssistantBlocks { blocks } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for block in blocks { out.push(block.clone()) }
+            .AssistantBlocks { blocks: out }
+        },
+        .Finish { reason, error } => .Finish { reason: reason.clone(), error: clone_finish_error(error) },
+    }
+}
+
+pub fn clone_events(events: Vec<LlmEvent>) -> Vec<LlmEvent> {
+    let out: Vec<LlmEvent> = Vec.new()
+    for ev in events { out.push(clone_event(ev)) }
+    out
+}
+
+priv fn usage_from_json(value: std.json.Value) -> LlmUsage {
+    LlmUsage {
+        input_tokens: json_field_u64(value, "inputTokens") ?? 0,
+        output_tokens: json_field_u64(value, "outputTokens") ?? 0,
+        cache_read_tokens: json_field_u64(value, "cacheReadTokens") ?? 0,
+        cache_write_tokens: json_field_u64(value, "cacheWriteTokens") ?? 0,
+    }
+}
+
+pub fn usage_json(usage: LlmUsage) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("inputTokens", json_u64(usage.input_tokens))
+    obj.push("outputTokens", json_u64(usage.output_tokens))
+    obj.push("cacheReadTokens", json_u64(usage.cache_read_tokens))
+    obj.push("cacheWriteTokens", json_u64(usage.cache_write_tokens))
+    obj.finish()
+}
+
+priv fn finish_error_from_json(value: std.json.Value) -> LlmFinishError {
+    LlmFinishError {
+        code: json_field_str(value, "code") ?? LLM_STREAM_DROP,
+        message: json_field_str(value, "message") ?? "",
+        category: json_field_str(value, "category") ?? "repair",
+        original_code: json_field_str(value, "originalCode") ?? "",
+    }
+}
+
+priv fn finish_error_json(err: LlmFinishError) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("code", json_str(err.code))
+    obj.push("message", json_str(err.message))
+    obj.push("category", json_str(err.category))
+    obj.push("originalCode", json_str(err.original_code))
+    obj.finish()
+}
+
+pub fn event_from_json(value: std.json.Value) -> LlmEvent fails { LlmError } {
+    let kind = json_field_str(value, "type") ?? ""
+    if kind == "text_delta" {
+        return .TextDelta { text: json_field_str(value, "text") ?? "" }
+    }
+    if kind == "tool_call_delta" {
+        return .ToolCallDelta {
+            index: json_field_u64(value, "index") ?? 0,
+            id: json_field_str(value, "id"),
+            name: json_field_str(value, "name"),
+            args_raw_delta: json_field_str(value, "argsRawDelta"),
+            args_raw: json_field_str(value, "argsRaw"),
+        }
+    }
+    if kind == "usage" {
+        let usage = json_field(value, "usage") ?? .Null
+        return .Usage { usage: usage_from_json(usage) }
+    }
+    if kind == "assistant_blocks" {
+        let blocks: Vec<std.json.Value> = Vec.new()
+        if json_field(value, "blocks") is .Some(raw) {
+            match raw {
+                .List { items } => {
+                    for i in 0..items.len() { blocks.push(items.get(i).clone()) }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+            }
+        }
+        return .AssistantBlocks { blocks }
+    }
+    if kind == "finish" {
+        let error: Option<LlmFinishError> = if json_field(value, "error") is .Some(raw) {
+            .Some(finish_error_from_json(raw))
+        } else {
+            .None
+        }
+        return .Finish { reason: json_field_str(value, "reason") ?? "stop", error }
+    }
+    fail llm_error(LLM_INVALID_REQUEST, "unknown LLM event type ${kind}")
+}
+
+pub fn event_json(ev: LlmEvent) -> std.json.Value {
+    let obj = std.json.object()
+    match ev {
+        .TextDelta { text } => {
+            obj.push("type", json_str("text_delta"))
+            obj.push("text", json_str(text))
+        },
+        .ToolCallDelta { index, id, name, args_raw_delta, args_raw } => {
+            obj.push("type", json_str("tool_call_delta"))
+            obj.push("index", json_u64(index))
+            if id is .Some(value) { obj.push("id", json_str(value)) }
+            if name is .Some(value) { obj.push("name", json_str(value)) }
+            if args_raw_delta is .Some(value) { obj.push("argsRawDelta", json_str(value)) }
+            if args_raw is .Some(value) { obj.push("argsRaw", json_str(value)) }
+        },
+        .Usage { usage } => {
+            obj.push("type", json_str("usage"))
+            obj.push("usage", usage_json(usage))
+        },
+        .AssistantBlocks { blocks } => {
+            obj.push("type", json_str("assistant_blocks"))
+            obj.push("blocks", json_list(blocks))
+        },
+        .Finish { reason, error } => {
+            obj.push("type", json_str("finish"))
+            obj.push("reason", json_str(reason))
+            if error is .Some(err) { obj.push("error", finish_error_json(err)) }
+        },
+    }
+    obj.finish()
+}
+
+priv fn ensure_call_slot(mut slots: Vec<Option<CollectedCall>>, index: u64) {
+    loop (i: u64 = slots.len()) {
+        if i > index { break }
+        slots.push(.None)
+        continue(i + 1)
+    }
+}
+
+/// Collect normalized stream events into text, tool calls, usage, and finish.
+pub fn collect_events(events: Vec<LlmEvent>) -> Collected {
+    let text = ""
+    let slots: Vec<Option<CollectedCall>> = Vec.new()
+    let usage: Option<LlmUsage> = .None
+    let finish_reason = "stop"
+    let error: Option<LlmFinishError> = .None
+    let assistant_blocks: Option<Vec<std.json.Value>> = .None
+    let saw_finish = false
+    for ev in events {
+        match ev {
+            .TextDelta { text: piece } => text.push(piece),
+            .ToolCallDelta { index, id, name, args_raw_delta, args_raw } => {
+                ensure_call_slot(mut slots, index)
+                let call = if slots.get_cloned(index) is .Some(slot) {
+                    if slot is .Some(found) {
+                        CollectedCall { id: found.id.clone(), name: found.name.clone(), args_raw: found.args_raw.clone() }
+                    } else {
+                        CollectedCall { id: "call_${index}", name: "", args_raw: "" }
+                    }
+                } else {
+                    CollectedCall { id: "call_${index}", name: "", args_raw: "" }
+                }
+                if id is .Some(value) { call.id = value.clone() }
+                if name is .Some(value) { call.name = value.clone() }
+                if args_raw_delta is .Some(delta) { call.args_raw.push(delta) }
+                else if args_raw is .Some(raw) { call.args_raw = raw.clone() }
+                slots[index] = .Some(call)
+            },
+            .Usage { usage: next } => usage = .Some(clone_usage(next)),
+            .AssistantBlocks { blocks } => {
+                let out: Vec<std.json.Value> = Vec.new()
+                for block in blocks { out.push(block.clone()) }
+                assistant_blocks = .Some(out)
+            },
+            .Finish { reason, error: finish_error } => {
+                saw_finish = true
+                finish_reason = reason.clone()
+                error = clone_finish_error(finish_error)
+            },
+        }
+    }
+    let tool_calls: Vec<CollectedCall> = Vec.new()
+    for slot in slots {
+        if slot is .Some(call) {
+            tool_calls.push(CollectedCall { id: call.id.clone(), name: call.name.clone(), args_raw: call.args_raw.clone() })
+        }
+    }
+    if !saw_finish {
+        finish_reason = "error"
+        error = .Some(LlmFinishError {
+            code: LLM_STREAM_DROP,
+            message: "stream ended without a finish event",
+            category: "repair",
+            original_code: "",
+        })
+    }
+    Collected { text, tool_calls, usage, finish_reason, error, assistant_blocks }
+}
+
+priv fn clone_llm_error(err: LlmError) -> LlmError {
+    LlmError {
+        code: err.code.clone(),
+        message: err.message.clone(),
+        status: err.status,
+        retry_after_ms: err.retry_after_ms,
+    }
+}
+
+pub fn collect_outcome(outcome: LlmOutcome) -> Collected fails { LlmError } {
+    if outcome.error is .Some(err) { fail clone_llm_error(err) }
+    collect_events(outcome.events)
+}
+
+pub fn LlmInner.kind(inner: LlmInner) -> str {
+    match inner {
+        .Mock(_) => "mock",
+        .Replay(_) => "replay",
+        .OpenAi(_) => "openai",
+        .Anthropic(_) => "anthropic",
+    }
+}
+
+pub fn LlmInner.stream(mut inner: LlmInner, request: LlmRequest) -> LlmOutcome needs { http.Client } {
+    match move inner {
+        .Mock(payload) => {
+            let llm = payload
+            let outcome = llm.stream(request)
+            inner = .Mock(llm)
+            outcome
+        },
+        .Replay(payload) => {
+            let llm = payload
+            let outcome = llm.stream(request)
+            inner = .Replay(llm)
+            outcome
+        },
+        .OpenAi(payload) => {
+            let llm = payload
+            let outcome = llm.stream(request)
+            inner = .OpenAi(llm)
+            outcome
+        },
+        .Anthropic(payload) => {
+            let llm = payload
+            let outcome = llm.stream(request)
+            inner = .Anthropic(llm)
+            outcome
+        },
+    }
+}
+
+pub fn LlmInner.summarize(mut inner: LlmInner, request: LlmRequest) -> str needs { http.Client } fails { LlmError } {
+    match move inner {
+        .Mock(payload) => {
+            let llm = payload
+            let summary = try { llm.summarize()? } catch {
+                LlmError { code, message, status, retry_after_ms } => {
+                    inner = .Mock(llm)
+                    fail LlmError { code, message, status, retry_after_ms }
+                },
+            }
+            inner = .Mock(llm)
+            summary
+        },
+        .Replay(payload) => {
+            let llm = payload
+            let summary = try { llm.summarize(request)? } catch {
+                LlmError { code, message, status, retry_after_ms } => {
+                    inner = .Replay(llm)
+                    fail LlmError { code, message, status, retry_after_ms }
+                },
+            }
+            inner = .Replay(llm)
+            summary
+        },
+        .OpenAi(payload) => {
+            let llm = payload
+            let summary = try { llm.summarize(request)? } catch {
+                LlmError { code, message, status, retry_after_ms } => {
+                    inner = .OpenAi(llm)
+                    fail LlmError { code, message, status, retry_after_ms }
+                },
+            }
+            inner = .OpenAi(llm)
+            summary
+        },
+        .Anthropic(payload) => {
+            let llm = payload
+            let summary = try { llm.summarize(request)? } catch {
+                LlmError { code, message, status, retry_after_ms } => {
+                    inner = .Anthropic(llm)
+                    fail LlmError { code, message, status, retry_after_ms }
+                },
+            }
+            inner = .Anthropic(llm)
+            summary
+        },
+    }
+}
+
+pub fn LlmInner.repair_tool_args(mut inner: LlmInner, request: LlmRequest, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str needs { http.Client } fails { LlmError } {
+    match move inner {
+        .Mock(payload) => {
+            let llm = payload
+            let args = try { llm.repair_tool_args()? } catch {
+                LlmError { code, message, status, retry_after_ms } => {
+                    inner = .Mock(llm)
+                    fail LlmError { code, message, status, retry_after_ms }
+                },
+            }
+            inner = .Mock(llm)
+            args
+        },
+        .Replay(payload) => {
+            let llm = payload
+            let args = try { llm.repair_tool_args(request)? } catch {
+                LlmError { code, message, status, retry_after_ms } => {
+                    inner = .Replay(llm)
+                    fail LlmError { code, message, status, retry_after_ms }
+                },
+            }
+            inner = .Replay(llm)
+            args
+        },
+        .OpenAi(payload) => {
+            let llm = payload
+            let args = try { llm.repair_tool_args(tool_name, schema, raw_args, errors)? } catch {
+                LlmError { code, message, status, retry_after_ms } => {
+                    inner = .OpenAi(llm)
+                    fail LlmError { code, message, status, retry_after_ms }
+                },
+            }
+            inner = .OpenAi(llm)
+            args
+        },
+        .Anthropic(payload) => {
+            let llm = payload
+            let args = try { llm.repair_tool_args(tool_name, schema, raw_args, errors)? } catch {
+                LlmError { code, message, status, retry_after_ms } => {
+                    inner = .Anthropic(llm)
+                    fail LlmError { code, message, status, retry_after_ms }
+                },
+            }
+            inner = .Anthropic(llm)
+            args
+        },
+    }
+}
+
+priv fn ascii_letter(b: u8) -> str {
+    if b == 97 { return "a" }
+    if b == 98 { return "b" }
+    if b == 99 { return "c" }
+    if b == 100 { return "d" }
+    if b == 101 { return "e" }
+    if b == 102 { return "f" }
+    if b == 103 { return "g" }
+    if b == 104 { return "h" }
+    if b == 105 { return "i" }
+    if b == 106 { return "j" }
+    if b == 107 { return "k" }
+    if b == 108 { return "l" }
+    if b == 109 { return "m" }
+    if b == 110 { return "n" }
+    if b == 111 { return "o" }
+    if b == 112 { return "p" }
+    if b == 113 { return "q" }
+    if b == 114 { return "r" }
+    if b == 115 { return "s" }
+    if b == 116 { return "t" }
+    if b == 117 { return "u" }
+    if b == 118 { return "v" }
+    if b == 119 { return "w" }
+    if b == 120 { return "x" }
+    if b == 121 { return "y" }
+    if b == 122 { return "z" }
+    ""
+}
+
+priv fn ascii_lower_text(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push(ascii_letter(b + 32))
+            i += 1
+            continue
+        }
+        let next = i + 1
+        loop {
+            if next >= text.len() || text.is_char_boundary(next) { break }
+            next += 1
+        }
+        out.push(text[i..next])
+        i = next
+    }
+    out
+}
+
+pub fn text_has_any(hay: str, needles: Vec<str>) -> bool {
+    let lower = ascii_lower_text(hay)
+    for needle in needles {
+        if lower.contains(ascii_lower_text(needle)) { return true }
+    }
+    false
+}
+
+pub fn clip_llm_text(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = text.floor_char_boundary(max)
+    text[0..end].clone()
+}
+
+pub fn messages_json(messages: Vec<Message>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for msg in messages {
+        let obj = std.json.object()
+        obj.push("role", json_str(msg.role))
+        obj.push("content", json_str(msg.content))
+        items.push(obj.finish())
+    }
+    json_list(items)
+}
+
+pub fn extract_json_object(text: str) -> str {
+    let start = text.find("{") ?? return text.trim()
+    let end = text.len()
+    loop (i: u64 = text.len()) {
+        if i == 0 { break }
+        if text.byte(i - 1) == 125 { // '}'
+            end = i
+            break
+        }
+        continue(i - 1)
+    }
+    if end <= start { return text.trim() }
+    text[start..end].clone()
+}

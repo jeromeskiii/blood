@@ -1,0 +1,478 @@
+namespace clh
+
+/// Confined workspace root. All corpus I/O goes through this type.
+/// `max_read_bytes` defaults to the Node LocalFs cap (2 MiB).
+pub struct Workspace {
+    pub root: str
+    pub max_read_bytes: u64 = 2097152u64
+}
+
+pub struct FileRead {
+    pub path: str
+    pub content: str
+    pub bytes: u64
+    pub truncated: bool
+    pub start_line: Option<u64>
+    pub end_line: Option<u64>
+    pub total_lines: Option<u64>
+}
+
+pub struct FileStat {
+    pub path: str
+    pub size: u64
+    pub is_dir: bool
+}
+
+pub struct FileWrite {
+    pub path: str
+    pub bytes: u64
+}
+
+pub struct FileEdit {
+    pub path: str
+    pub replacements: u64
+    pub bytes: u64
+}
+
+pub struct GrepMatch {
+    pub path: str
+    pub line: u64
+    pub text: str
+}
+
+pub struct GrepResult {
+    pub pattern: str
+    pub count: u64
+    pub truncated: bool
+    pub matches: Vec<GrepMatch>
+}
+
+pub struct GrepOptions {
+    pub glob: Option<str> = .None
+    pub regex: bool = false
+    pub case_sensitive: bool = true
+    pub max_matches: u64 = 100u64
+}
+
+priv struct ResolvedPath {
+    priv abs: str
+    priv real: str
+    priv rel: str
+}
+
+pub fn Workspace.new(root: str) -> Workspace {
+    Workspace { root: root.clone() }
+}
+
+pub fn Workspace.with_read_cap(root: str, max_read_bytes: u64) -> Workspace {
+    Workspace { root: root.clone(), max_read_bytes }
+}
+
+priv fn walk_ignored(name: str) -> bool {
+    name == ".git" || name == ".jj" || name == ".clh" || name == "node_modules" || name == "target" || name == ".suit"
+}
+
+priv fn strip_trailing_slash(path: str) -> str {
+    if path.len() > 1 && path.ends_with("/") { return path[0..path.len() - 1].clone() }
+    path.clone()
+}
+
+priv fn root_prefix(root: str) -> str {
+    let clean = strip_trailing_slash(root)
+    if clean == "/" { return "/" }
+    "${clean}/"
+}
+
+priv fn within_root(root: str, abs: str) -> bool {
+    let clean_root = strip_trailing_slash(root)
+    let clean_abs = strip_trailing_slash(abs)
+    if clean_abs == clean_root { return true }
+    clean_abs.starts_with(root_prefix(clean_root))
+}
+
+priv fn rel_of(root: str, abs: str) -> str fails { Error } {
+    let clean_root = strip_trailing_slash(root)
+    let clean_abs = strip_trailing_slash(abs)
+    if clean_abs == clean_root { return "." }
+    let prefix = root_prefix(clean_root)
+    if !clean_abs.starts_with(prefix) { fail path_escape("path escapes workspace root: ${abs}") }
+    clean_abs[prefix.len()..].clone()
+}
+
+priv fn has_dotdot(path: str) -> bool {
+    for part in path.replace("\\", "/").split("/") {
+        if part == ".." { return true }
+    }
+    false
+}
+
+/// Resolve `input` under the workspace root. Rejects empty, NUL, `..`, and escapes.
+pub fn Workspace.resolve(ws: Workspace, input: str) -> str fails { Error } {
+    if input.is_empty() { fail fs_invalid("FS_INVALID_PATH", "path must be a non-empty string") }
+    if input.contains("\0") { fail fs_invalid("FS_INVALID_PATH", "path contains NUL") }
+    if has_dotdot(input) { fail path_escape("path escapes workspace root: ${input}") }
+    let joined = if input.starts_with("/") { input.clone() } else { std.path.join(ws.root, input) }
+    let abs = std.path.normalize(joined)
+    if !within_root(ws.root, abs) { fail path_escape("path escapes workspace root: ${input}") }
+    abs
+}
+
+/// Count file lines the way Node LocalFs does: a trailing newline does not add an empty last line.
+priv fn file_lines(text: str) -> Vec<str> {
+    if text.is_empty() { return Vec.new() }
+    let lines = split_lines(text)
+    if text.ends_with("\n") && lines.len() > 0 && lines[lines.len() - 1].is_empty() {
+        return lines.slice(0, lines.len() - 1)
+    }
+    lines
+}
+
+priv fn decode_utf8_prefix(bytes: [u8]) -> str {
+    if bytes.len() == 0 { return "" }
+    loop (cut: u64 = bytes.len()) {
+        if cut == 0 { break "" }
+        let decoded: Option<str> = try { .Some(std.bytes.to_str(bytes[0..cut])?) } catch { std.Malformed { .. } => .None }
+        if decoded is .Some(text) { break text }
+        continue(cut - 1)
+    }
+}
+
+priv fn text_from_capped(bytes: Vec<u8>, cap: u64) -> (str, bool) {
+    if bytes.len() <= cap {
+        let text = decode_utf8_prefix(bytes.view_of())
+        return (text, false)
+    }
+    let prefix = bytes.view_of()[0..cap]
+    (decode_utf8_prefix(prefix), true)
+}
+
+priv fn read_bytes(abs: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => fail not_found("file not found: ${abs}") }
+}
+
+priv fn lstat_abs(abs: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn resolve_real(abs: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(abs)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Canonicalize the existing target or nearest existing ancestor. Dangling and escaping links fail.
+priv fn Workspace.contained(ws: Workspace, input: str, for_write: bool) -> ResolvedPath needs { std.sys.Fs } fails { Error } {
+    let abs = ws.resolve(input)?
+    let rel = rel_of(ws.root, abs)?
+    let probe: str = abs.clone()
+    loop {
+        if lstat_abs(probe) is .Some(st) {
+            if resolve_real(probe) is .Some(real) {
+                if !within_root(ws.root, real) {
+                    fail path_escape("resolved path escapes workspace root: ${input}")
+                }
+                if for_write && st.kind is .Symlink && probe == abs {
+                    fail path_escape("refusing to write through symlink: ${input}")
+                }
+                // Existing ancestor only proves containment. The missing target itself stays the lexical path.
+                if probe != abs {
+                    break ResolvedPath { abs: abs.clone(), real: abs.clone(), rel: rel.clone() }
+                }
+                let use_real = if for_write { abs.clone() } else { real }
+                break ResolvedPath { abs: abs.clone(), real: use_real, rel: rel.clone() }
+            }
+            if st.kind is .Symlink {
+                fail path_escape("broken symlink path: ${input}")
+            }
+            fail io_error("cannot resolve ${input}")
+        }
+        let parent = try { std.path.parent(probe)? } catch { NotFound { .. } => fail path_escape("cannot resolve ancestor for ${input}") }
+        if parent == probe { fail path_escape("cannot resolve ancestor for ${input}") }
+        probe = parent
+        if probe == strip_trailing_slash(ws.root) || within_root(ws.root, probe) && probe == strip_trailing_slash(ws.root) {
+            break ResolvedPath { abs: abs.clone(), real: abs.clone(), rel: rel.clone() }
+        }
+        if !within_root(ws.root, probe) && probe != strip_trailing_slash(ws.root) {
+            fail path_escape("path escapes workspace root: ${input}")
+        }
+    }
+}
+
+priv fn assert_safe_write(abs: str, input: str) needs { std.sys.Fs } fails { Error } {
+    if lstat_abs(abs) is .None { return }
+    let st = lstat_abs(abs) ?? return
+    if st.kind is .Dir { fail fs_invalid("FS_IS_DIRECTORY", "cannot write to directory: ${input}") }
+    if st.kind is .Symlink { fail path_escape("refusing to write through symlink: ${input}") }
+    if st.nlink > 1 {
+        fail hard_link("refusing to write through hard link (nlink=${st.nlink}): ${input}")
+    }
+}
+
+priv fn write_nofollow(abs: str, content: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.write_text(abs, content)? } catch { std.sys.IoError { .. } => fail io_error("cannot write ${abs}") }
+}
+
+/// Read a workspace file, optionally a 1-indexed inclusive line range.
+pub fn Workspace.read(ws: Workspace, input: str, start_line: Option<u64> = .None, end_line: Option<u64> = .None) -> FileRead needs { std.sys.Fs } fails { Error } {
+    let has_range = start_line is .Some(_) || end_line is .Some(_)
+    if has_range {
+        if start_line is .Some(s) && s < 1 { fail fs_invalid("FS_INVALID_RANGE", "startLine must be an integer >= 1") }
+        if end_line is .Some(e) && e < 1 { fail fs_invalid("FS_INVALID_RANGE", "endLine must be an integer >= 1") }
+        if start_line is .Some(s) && end_line is .Some(e) && e < s {
+            fail fs_invalid("FS_INVALID_RANGE", "endLine must be >= startLine")
+        }
+    }
+    let info = ws.contained(input, false)?
+    let st = try { std.sys.Fs.stat(info.real)? } catch { std.sys.IoError { .. } => fail not_found("file not found: ${input}") }
+    if st.kind is .Dir { fail fs_invalid("FS_IS_DIRECTORY", "path is a directory: ${input}") }
+    let raw = read_bytes(info.real)?
+    if !has_range {
+        let (content, truncated) = text_from_capped(raw, ws.max_read_bytes)
+        return FileRead {
+            path: info.rel,
+            content,
+            bytes: st.len,
+            truncated,
+            start_line: .None,
+            end_line: .None,
+            total_lines: .None,
+        }
+    }
+    let full = decode_utf8_prefix(raw.view_of())
+    let lines = file_lines(full)
+    let from = start_line ?? 1u64
+    let to = end_line ?? lines.len()
+    let selected: Vec<str> = Vec.new()
+    let selected_bytes: u64 = 0
+    let truncated = false
+    for i in 0..lines.len() {
+        let line_no = i + 1
+        if line_no < from || line_no > to { continue }
+        if truncated { continue }
+        let piece = if selected.is_empty() { lines[i].clone() } else { "\n${lines[i]}" }
+        let piece_len = std.bytes.of_str(piece).len()
+        if selected_bytes + piece_len > ws.max_read_bytes {
+            truncated = true
+        } else {
+            selected.push(piece)
+            selected_bytes += piece_len
+        }
+    }
+    let actual_end = if lines.len() == 0 || from > lines.len() { 0u64 } else { std.num.min(to, lines.len()) }
+    FileRead {
+        path: info.rel,
+        content: std.text.join(selected, ""),
+        bytes: st.len,
+        truncated,
+        start_line: .Some(from),
+        end_line: .Some(actual_end),
+        total_lines: .Some(lines.len()),
+    }
+}
+
+pub fn Workspace.stat(ws: Workspace, input: str) -> FileStat needs { std.sys.Fs } fails { Error } {
+    let info = ws.contained(input, false)?
+    let st = try { std.sys.Fs.stat(info.real)? } catch { std.sys.IoError { .. } => fail not_found("path not found: ${input}") }
+    FileStat { path: info.rel, size: st.len, is_dir: st.kind is .Dir }
+}
+
+pub fn Workspace.write(ws: Workspace, input: str, content: str) -> FileWrite needs { std.sys.Fs } fails { Error } {
+    let info = ws.contained(input, true)?
+    let parent = try { std.path.parent(info.abs)? } catch { NotFound { .. } => fail path_escape("cannot resolve parent for ${input}") }
+    if !within_root(ws.root, parent) { fail path_escape("parent directory escapes workspace root: ${input}") }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail io_error("cannot create parent for ${input}") }
+    let real_parent = resolve_real(parent) ?? parent.clone()
+    if !within_root(ws.root, real_parent) { fail path_escape("parent directory escapes workspace root: ${input}") }
+    assert_safe_write(info.abs, input)?
+    write_nofollow(info.abs, content)?
+    FileWrite { path: info.rel, bytes: std.bytes.of_str(content).len() }
+}
+
+priv fn count_substr_exact(hay: str, needle: str) -> u64 {
+    let n: u64 = 0
+    loop (at: u64 = 0) {
+        if at >= hay.len() { break n }
+        let hit = hay.find_from(needle, at) ?? break n
+        n += 1
+        at = hit + needle.len()
+        if needle.len() == 0 { at += 1 }
+        continue(at)
+    }
+}
+
+priv fn replace_once(hay: str, needle: str, replacement: str) -> str {
+    let idx = hay.find(needle) ?? hay.len()
+    if idx >= hay.len() { return hay.clone() }
+    "${hay[0..idx]}${replacement}${hay[idx + needle.len()..]}"
+}
+
+/// Replace exact text in an existing workspace file. Fails on 0 matches, or >1 unless `replace_all`.
+pub fn Workspace.edit(ws: Workspace, input: str, old_text: str, new_text: str, replace_all: bool) -> FileEdit needs { std.sys.Fs } fails { Error } {
+    if old_text.is_empty() { fail fs_invalid("FS_INVALID_EDIT", "oldText must be a non-empty string") }
+    if old_text == new_text { fail fs_invalid("FS_EDIT_NOOP", "newText is identical to oldText") }
+    let info = ws.contained(input, false)?
+    assert_safe_write(info.abs, input)?
+    let st = try { std.sys.Fs.stat(info.abs)? } catch { std.sys.IoError { .. } => fail not_found("file not found: ${input}") }
+    if st.kind is .Dir { fail fs_invalid("FS_IS_DIRECTORY", "cannot edit directory: ${input}") }
+    if st.len > ws.max_read_bytes {
+        fail fs_invalid("FS_TOO_LARGE", "file exceeds maxReadBytes (${ws.max_read_bytes}): ${info.rel}")
+    }
+    let raw = read_bytes(info.abs)?
+    let current = decode_utf8_prefix(raw.view_of())
+    let count = count_substr_exact(current, old_text)
+    if count == 0 { fail fs_invalid("FS_EDIT_NOT_FOUND", "oldText not found in ${info.rel}") }
+    if count > 1 && !replace_all {
+        fail fs_invalid("FS_EDIT_AMBIGUOUS", "oldText matched ${count} times in ${info.rel}; provide more context or set replaceAll: true")
+    }
+    let updated = if replace_all { current.replace(old_text, new_text) } else { replace_once(current, old_text, new_text) }
+    let replacements = if replace_all { count } else { 1u64 }
+    write_nofollow(info.abs, updated)?
+    FileEdit { path: info.rel, replacements, bytes: std.bytes.of_str(updated).len() }
+}
+
+priv fn glob_regex(pattern: str) -> str {
+    let norm = pattern.replace("\\", "/")
+    let trimmed = if norm.starts_with("./") { norm[2..].clone() } else { norm }
+    let out = "^"
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch == 42u8 {
+            if i + 1 < trimmed.len() && trimmed.byte(i + 1) == 42u8 {
+                if i + 2 < trimmed.len() && trimmed.byte(i + 2) == 47u8 {
+                    out.push("(?:.*/)?")
+                    i += 3
+                    continue
+                }
+                out.push(".*")
+                i += 2
+                continue
+            }
+            out.push("[^/]*")
+            i += 1
+            continue
+        }
+        if ch == 63u8 {
+            out.push("[^/]")
+            i += 1
+            continue
+        }
+        if ch == 46u8 || ch == 43u8 || ch == 94u8 || ch == 36u8 || ch == 123u8 || ch == 125u8 || ch == 40u8 || ch == 41u8 || ch == 124u8 || ch == 91u8 || ch == 93u8 || ch == 92u8 {
+            out.push("\\")
+        }
+        out.push(trimmed[i..i + 1])
+        i += 1
+    }
+    out.push("$")
+    out
+}
+
+priv fn contained_file(ws: Workspace, abs: str) -> bool needs { std.sys.Fs } {
+    let real = resolve_real(abs) ?? return false
+    within_root(ws.root, real)
+}
+
+priv fn walk_files(ws: Workspace, pattern: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let matcher: Option<regex.Matcher> = if pattern is .Some(pat) {
+        let compiled = try { regex.Matcher.compile(glob_regex(pat), regex.CompileOptions {})? } catch { regex.Refused { .. } => fail fs_invalid("FS_INVALID_PATTERN", "invalid glob pattern: ${pat}") }
+        .Some(compiled)
+    } else {
+        .None
+    }
+    let files: Vec<str> = Vec.new()
+    let stack: Vec<str> = Vec.new()
+    stack.push(strip_trailing_slash(ws.root))
+    let visited: u64 = 0
+    while stack.len() > 0 && files.len() < 500 && visited < 50000 {
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        let names: Vec<str> = Vec.new()
+        for e in entries { names.push(e.name.clone()) }
+        names.sort()
+        for name in names {
+            visited += 1
+            let abs = std.path.join(dir, name)
+            let st = try { std.sys.Fs.lstat(abs)? } catch { std.sys.IoError { .. } => continue }
+            if st.kind is .Dir {
+                if !walk_ignored(name) { stack.push(abs) }
+                continue
+            }
+            if st.kind is .Symlink {
+                let target = try { std.sys.Fs.stat(abs)? } catch { std.sys.IoError { .. } => continue }
+                if target.kind is .Dir { continue }
+            }
+            if !(st.kind is .File || st.kind is .Symlink) { continue }
+            if !contained_file(ws, abs) { continue }
+            let rel = rel_of(ws.root, abs)?
+            if matcher is .Some(m) && !regex.is_match(m, rel) { continue }
+            files.push(rel)
+            if files.len() >= 500 { break }
+        }
+    }
+    files.sort()
+    files
+}
+
+/// Walk files under the workspace, skipping ignored directory names. Caps at 500 results.
+pub fn Workspace.glob_files(ws: Workspace) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    walk_files(ws, .None)?
+}
+
+/// List workspace files matching a glob (`*` and `**`).
+pub fn Workspace.glob(ws: Workspace, pattern: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    if pattern.is_empty() { fail fs_invalid("FS_INVALID_PATTERN", "pattern must be a non-empty string") }
+    walk_files(ws, .Some(pattern.clone()))?
+}
+
+priv fn looks_binary(bytes: [u8]) -> bool {
+    let n = std.num.min(bytes.len(), 8192u64)
+    for i in 0..n {
+        if bytes[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn line_matches_grep(line: str, pattern: str, options: GrepOptions, compiled: Option<regex.Matcher>) -> bool {
+    if options.regex {
+        if compiled is .Some(m) { return regex.is_match(m, line) }
+        return false
+    }
+    if options.case_sensitive { return line.contains(pattern) }
+    std.text.ascii_lower_str(line).contains(std.text.ascii_lower_str(pattern))
+}
+
+/// Search UTF-8 workspace files. Skips binaries, ignored dirs, and files over the read cap.
+pub fn Workspace.grep(ws: Workspace, pattern: str, options: GrepOptions) -> GrepResult needs { std.sys.Fs } fails { Error } {
+    if pattern.is_empty() { fail fs_invalid("FS_INVALID_PATTERN", "pattern must be a non-empty string") }
+    let compiled: Option<regex.Matcher> = if options.regex {
+        let opts_pat = if options.case_sensitive { pattern.clone() } else { "(?i)${pattern}" }
+        let m = try { regex.Matcher.compile(opts_pat, regex.CompileOptions {})? } catch { regex.Refused { .. } => fail fs_invalid("FS_INVALID_PATTERN", "invalid regular expression: ${pattern}") }
+        .Some(m)
+    } else {
+        .None
+    }
+    let cap = if options.max_matches == 0 { 100u64 } else { std.num.min(std.num.max(options.max_matches, 1u64), 500u64) }
+    let glob_pat = options.glob ?? "**/*"
+    let files = ws.glob(glob_pat)?
+    let matches: Vec<GrepMatch> = Vec.new()
+    let truncated = false
+    for rel in files {
+        let info = try { ws.contained(rel, false)? } catch { Error { .. } => continue }
+        let st = try { std.sys.Fs.stat(info.real)? } catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is .File) || st.len == 0 || st.len > ws.max_read_bytes { continue }
+        let raw = try { std.sys.Fs.read(info.real)? } catch { std.sys.IoError { .. } => continue }
+        if looks_binary(raw.view_of()) { continue }
+        let content = decode_utf8_prefix(raw.view_of())
+        let lines = split_lines(content)
+        for i in 0..lines.len() {
+            if line_matches_grep(lines[i], pattern, options, compiled) {
+                if matches.len() >= cap {
+                    truncated = true
+                    break
+                }
+                let text = if lines[i].len() > 500 { "${lines[i][0..500]}…" } else { lines[i].clone() }
+                matches.push(GrepMatch { path: rel.clone(), line: i + 1, text })
+            }
+        }
+        if truncated { break }
+    }
+    GrepResult { pattern: pattern.clone(), count: matches.len(), truncated, matches }
+}

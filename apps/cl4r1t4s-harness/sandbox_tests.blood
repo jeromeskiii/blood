@@ -1,0 +1,211 @@
+namespace clh
+
+priv const SANDBOX_NOW: str = "2026-12-18T00:00:00.000Z"
+
+priv fn sandbox_put(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, content)?
+}
+
+priv fn sandbox_chmod_exec(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
+priv fn sandbox_allow() -> PromptScript {
+    let choices: Vec<PromptChoice> = Vec.new()
+    choices.push(.AllowTool)
+    choices.push(.AllowTool)
+    PromptScript.new(choices)
+}
+
+priv fn sandbox_mock(root: str, move script: Vec<MockItem>) -> RuntimeOptions {
+    let options = runtime_options(root)
+    options.script = script
+    options.session_path = .Some("${root}/s.jsonl")
+    options.session_id = .Some("sandbox")
+    options.now = .Some(SANDBOX_NOW)
+    options.approval = sandbox_allow()
+    options
+}
+
+priv fn sandbox_event(event: std.json.Value) -> std.json.Value {
+    json_field(event, "data") ?? .Null
+}
+
+priv fn argv0(data: std.json.Value) -> str {
+    if json_field(data, "argv") is .Some(argv) {
+        match argv {
+            .List { items } => {
+                if items.len() == 0 { return "" }
+                return items.get(0).as_str() ?? ""
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+        }
+    }
+    ""
+}
+
+priv fn log_has(text: str, needle: str) -> bool {
+    for line in text.split("\n") {
+        if line == needle { return true }
+    }
+    false
+}
+
+priv fn docker_ready(image: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    if resolve_command_path("docker", path_env) is .None { return false }
+    let info = std.sys.command("docker")
+    std.sys.arg(mut info, "info")
+    let info_out = try { std.sys.Process.run_status(info)? } catch { std.sys.IoError { .. } => return false }
+    if !(info_out.status is .Code { code: 0 }) { return false }
+    let inspect = std.sys.command("docker")
+    std.sys.arg(mut inspect, "image")
+    std.sys.arg(mut inspect, "inspect")
+    std.sys.arg(mut inspect, image)
+    let inspect_out = try { std.sys.Process.run_status(inspect)? } catch { std.sys.IoError { .. } => return false }
+    inspect_out.status is .Code { code: 0 }
+}
+
+test "Week 4: Docker sandbox sits behind the Process seam; tools unchanged" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let local_dir = std.r#test.TempDir.with_prefix("clh-docker-local")?
+        defer std.r#test.TempDir.close_quiet(move local_dir)
+        let docker_dir = std.r#test.TempDir.with_prefix("clh-docker-fake")?
+        defer std.r#test.TempDir.close_quiet(move docker_dir)
+        let fake = "${docker_dir.path()}/fake-docker.sh"
+        let log_file = "${docker_dir.path()}/docker-args.txt"
+        sandbox_put(fake, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '${log_file}'\necho \"docker-ran:$*\"\n")?
+        sandbox_chmod_exec(fake)?
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("c1", "process_exec", "{\"argv\":[\"node\",\"-e\",\"console.log(1)\"]}"))
+        script.push(stream_text("done"))
+        let local_rt = create_runtime(sandbox_mock(local_dir.path(), script))?
+        let local_done = local_rt.run(run_options("run"))?
+        local_rt = local_done.runtime
+        assert local_done.result.ok
+        assert (json_field_str(sandbox_event(local_rt.session.find("tool/result")[0]), "content") ?? "").contains("1")
+
+        let docker_script: Vec<MockItem> = Vec.new()
+        docker_script.push(stream_tool("c1", "process_exec", "{\"argv\":[\"node\",\"-e\",\"console.log(1)\"]}"))
+        docker_script.push(stream_text("done"))
+        let options = sandbox_mock(docker_dir.path(), docker_script)
+        options.sandbox = .Some("docker")
+        options.docker_image = .Some("node:24-alpine")
+        options.docker_bin = .Some(fake.clone())
+        let docker_rt = create_runtime(options)?
+        let docker_done = docker_rt.run(run_options("run"))?
+        docker_rt = docker_done.runtime
+        assert docker_done.result.ok
+        assert (json_field_str(sandbox_event(docker_rt.session.find("tool/result")[0]), "content") ?? "").contains("docker-ran")
+        let args = std.sys.Fs.read_text(log_file)?
+        assert log_has(args, "run")
+        assert log_has(args, "--network")
+        assert log_has(args, "none")
+        assert log_has(args, "--cap-drop")
+        assert log_has(args, "ALL")
+        assert log_has(args, "--security-opt")
+        assert log_has(args, "no-new-privileges")
+        assert log_has(args, "--memory")
+        assert log_has(args, "512m")
+        assert log_has(args, "--pids-limit")
+        assert log_has(args, "256")
+        assert log_has(args, "--read-only")
+        assert log_has(args, "--tmpfs")
+        assert log_has(args, "node:24-alpine")
+        assert log_has(args, "${docker_rt.config.workspace_root}:/workspace:rw") || args.contains(":/workspace:rw")
+        assert tools_fingerprint(local_rt.tools.definitions()) == tools_fingerprint(docker_rt.tools.definitions())
+        let d_exec = sandbox_event(docker_rt.session.find("process/exec")[0])
+        assert json_field_str(d_exec, "sandbox") == .Some("docker")
+        assert json_field_str(d_exec, "image") == .Some("node:24-alpine")
+        assert argv0(d_exec) == "node"
+        assert (json_field_str(d_exec, "containerName") ?? "").starts_with("clh-")
+        let l_exec = sandbox_event(local_rt.session.find("process/exec")[0])
+        assert json_field_str(l_exec, "sandbox") == .Some("local")
+        assert validate_replay(docker_rt.session.entries(), ValidateOptions {}).ok
+        assert validate_replay(local_rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "Week 4: Docker sandbox rejects cwd that escapes via symlink" {
+    provide { std.sys.Host } {
+        let root_dir = std.r#test.TempDir.with_prefix("clh-docker-cwd")?
+        defer std.r#test.TempDir.close_quiet(move root_dir)
+        let outside_dir = std.r#test.TempDir.with_prefix("clh-docker-cwd-out")?
+        defer std.r#test.TempDir.close_quiet(move outside_dir)
+        std.sys.Fs.make_dir_all("${outside_dir.path()}/secret-dir")?
+        std.sys.Fs.symlink("${outside_dir.path()}/secret-dir", "${root_dir.path()}/escape-cwd")?
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let docker = DockerProcess.new(root_dir.path(), ["node"], "node:24-alpine", "docker")?
+        docker.path_env = path_env
+        let escaped = try { let _ = docker.exec(ProcessRequest { argv: ["node", "-e", "1"], cwd: "escape-cwd" })?; false } catch { Error { code, .. } => code == "PROCESS_CWD_ESCAPE" }
+        assert escaped
+    }
+}
+
+test "Week 4: Docker cwd keeps ..-prefixed names and rejects real traversal" {
+    provide { std.sys.Host } {
+        let root_dir = std.r#test.TempDir.with_prefix("clh-docker-dot")?
+        defer std.r#test.TempDir.close_quiet(move root_dir)
+        let root = root_dir.path()
+        std.sys.Fs.make_dir_all("${root}/..foo")?
+        let fake = "${root}/fake-docker.sh"
+        let log_file = "${root}/docker-args.txt"
+        sandbox_put(fake, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '${log_file}'\n")?
+        sandbox_chmod_exec(fake)?
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let docker = DockerProcess.new(root, ["node"], "node:24-alpine", fake)?
+        docker.path_env = path_env
+        let kept = docker.exec(ProcessRequest { argv: ["node", "-e", "1"], cwd: "..foo" })?
+        assert kept.cwd == "..foo"
+        assert kept.argv[0] == "node"
+        let args = std.sys.Fs.read_text(log_file)?
+        assert log_has(args, "/workspace/..foo")
+        let up = try { let _ = docker.exec(ProcessRequest { argv: ["node", "-e", "1"], cwd: ".." })?; false } catch { Error { code, .. } => code == "PROCESS_CWD_ESCAPE" }
+        assert up
+        let parent = try { let _ = docker.exec(ProcessRequest { argv: ["node", "-e", "1"], cwd: "../" })?; false } catch { Error { code, .. } => code == "PROCESS_CWD_ESCAPE" }
+        assert parent
+    }
+}
+
+test "unknown sandbox is rejected and docker config defaults load" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("clh-docker-cfg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad = sandbox_mock(dir.path(), Vec.new())
+        bad.sandbox = .Some("podman")
+        let rejected = try { let _ = create_runtime(bad)?; false } catch { Error { code, .. } => code == "SANDBOX" }
+        assert rejected
+        let cfg = load_config(runtime_options(dir.path()))
+        if std.sys.Env.var("CLH_DOCKER_IMAGE") is .None { assert cfg.docker_image == "node:24-alpine" }
+        if std.sys.Env.var("CLH_DOCKER_BIN") is .None { assert cfg.docker_bin == "docker" }
+    }
+}
+
+test "Week 4: real Docker container executes process_exec confined to /workspace" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let image = std.sys.Env.var("CLH_DOCKER_IMAGE") ?? "node:24-alpine"
+        if !docker_ready(image) { return }
+        let dir = std.r#test.TempDir.with_prefix("clh-docker-real")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("c1", "process_exec", "{\"argv\":[\"node\",\"-e\",\"require(\\\"fs\\\").writeFileSync(\\\"from-docker.txt\\\", process.cwd() + \\\"\\\\n\\\"); console.log(\\\"container-ok:\\\" + process.cwd())\"]}"))
+        script.push(stream_text("done"))
+        let options = sandbox_mock(dir.path(), script)
+        options.sandbox = .Some("docker")
+        options.docker_image = .Some(image.clone())
+        let rt = create_runtime(options)?
+        let done = rt.run(run_options("run in docker"))?
+        rt = done.runtime
+        assert done.result.ok
+        assert (json_field_str(sandbox_event(rt.session.find("tool/result")[0]), "content") ?? "").contains("container-ok:/workspace")
+        assert std.sys.Fs.read_text("${dir.path()}/from-docker.txt")? == "/workspace\n"
+        let exec_evt = sandbox_event(rt.session.find("process/exec")[0])
+        assert json_field_str(exec_evt, "sandbox") == .Some("docker")
+        assert json_field_str(exec_evt, "image") == .Some(image)
+        assert json_field_u64(exec_evt, "exitCode") == .Some(0u64)
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}

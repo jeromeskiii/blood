@@ -1,0 +1,36 @@
+namespace clh
+
+/// Maximum buffered SSE body for one live provider response (32 MiB).
+priv const LIVE_HTTP_MAX_RESPONSE_BYTES: u64 = 33_554_432
+
+/// POST `body` through the injected scripted replies, or through `http.Client` when `live`.
+pub fn llm_http_post(mut http: ScriptedHttp, live: bool, url: str, move headers: Vec<HttpHeader>, body: str) -> HttpReply needs { http.Client } fails { LlmError } {
+    if live {
+        live_http_post(url, move headers, body)?
+    } else {
+        http.post(url, move headers, body)?
+    }
+}
+
+priv fn live_http_post(url: str, move headers: Vec<HttpHeader>, body: str) -> HttpReply needs { http.Client } fails { LlmError } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout.streaming())
+        .with_max_response_bytes(LIVE_HTTP_MAX_RESPONSE_BYTES)
+    for header in headers {
+        req = try { req.with_header(header.name, header.value)? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail llm_error(LLM_INVALID_REQUEST, "invalid HTTP header ${header.name}"),
+        }
+    }
+    let posted: std.Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+    let response = match posted {
+        .Ok(value) => value,
+        .Err(err) => fail llm_error(LLM_STREAM_DROP, "network error: ${http.ClientError.describe(err)}"),
+    }
+    let decoded: std.Result<str, http.ClientError> = try response.text()
+    let text = match decoded {
+        .Ok(value) => value,
+        .Err(_) => fail llm_error(LLM_STREAM_DROP, "network error: response body is not UTF-8"),
+    }
+    HttpReply { status: response.status.to_u64(), body: text }
+}

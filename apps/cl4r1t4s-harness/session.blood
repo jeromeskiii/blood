@@ -1,0 +1,180 @@
+namespace clh
+
+pub struct SessionCreate {
+    pub path: Option<str> = .None
+    pub workspace_root: str
+    pub model: str = "mock"
+    pub pinned: bool = false
+    pub tools_hash: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub now: str
+}
+
+pub struct SessionLog {
+    pub path: Option<str>
+    pub header: std.json.Value
+    pub events: Vec<std.json.Value>
+    pub sealed: bool
+    pub redact: bool
+    pub secrets: Vec<str>
+}
+
+priv fn hex_bytes(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes {
+        let hi = b / 16
+        let lo = b % 16
+        out.push(nibble_char(hi))
+        out.push(nibble_char(lo))
+    }
+    out
+}
+
+priv fn nibble_char(n: u8) -> str {
+    if n < 10 { return "${n}" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    "f"
+}
+
+priv fn new_session_id() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => fail io_error("cannot generate session id") }
+    hex_bytes(bytes)
+}
+
+priv fn header_value(options: SessionCreate, session_id: str) -> std.json.Value {
+    let header = std.json.object()
+    header.push("type", json_str("header"))
+    header.push("version", json_u64(1))
+    header.push("deriveVersion", json_u64(DERIVE_VERSION))
+    header.push("promptTemplateVersion", json_str(PROMPT_TEMPLATE_VERSION))
+    header.push("sessionId", json_str(session_id))
+    header.push("createdAt", json_str(options.now))
+    header.push("workspaceRoot", json_str(options.workspace_root))
+    header.push("model", json_str(options.model))
+    header.push("pinned", json_bool(options.pinned))
+    if options.tools_hash is .Some(hash) { header.push("toolsHash", json_str(hash)) }
+    header.finish()
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, .Append)? } catch { std.sys.IoError { .. } => fail io_error("cannot append ${path}") }
+    let text = "${line}\n"
+    let wrote = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_error("cannot append ${path}")
+        },
+    }
+    let _ = wrote
+    try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => fail io_error("cannot close ${path}") }
+}
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { Error } {
+    let parent = try { std.path.parent(path)? } catch { NotFound { .. } => return }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail io_error("cannot create ${parent}") }
+}
+
+pub fn SessionLog.create(options: SessionCreate) -> SessionLog needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let session_id = if options.session_id is .Some(id) { id.clone() } else { new_session_id()? }
+    let header = header_value(options, session_id)
+    if options.path is .Some(path) {
+        ensure_parent(path)?
+        try { std.sys.write_text(path, "${std.json.encode(header)}\n")? } catch { std.sys.IoError { .. } => fail io_error("cannot write ${path}") }
+    }
+    SessionLog { path: options.path.clone(), header, events: Vec.new(), sealed: false, redact: false, secrets: Vec.new() }
+}
+
+pub fn SessionLog.open(path: str) -> SessionLog needs { std.sys.Fs } fails { Error } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail not_found("session log not found: ${path}"),
+        std.Malformed { .. } => fail malformed("session log is not UTF-8: ${path}"),
+    }
+    let lines: Vec<str> = Vec.new()
+    for line in raw.split("\n") {
+        if !line.trim().is_empty() { lines.push(line.clone()) }
+    }
+    if lines.len() == 0 { fail invalid_args("session log missing header") }
+    let header = try { std.json.decode<std.json.Value>(lines[0])? } catch { std.json.Bad { .. } => fail json_error("session log header is not JSON") }
+    if (json_field_str(header, "type") ?? "") != "header" { fail invalid_args("session log missing header") }
+    let events: Vec<std.json.Value> = Vec.new()
+    for i in 1..lines.len() {
+        let event = try { std.json.decode<std.json.Value>(lines[i])? } catch { std.json.Bad { .. } => fail json_error("session log line ${i} is not JSON") }
+        events.push(event)
+    }
+    let sealed = if events.len() > 0 {
+        (json_field_str(events[events.len() - 1], "type") ?? "") == "session/seal"
+    } else {
+        false
+    }
+    SessionLog { path: .Some(path.clone()), header, events, sealed, redact: false, secrets: Vec.new() }
+}
+
+pub fn SessionLog.entries(log: SessionLog) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    out.push(log.header.clone())
+    for event in log.events { out.push(event.clone()) }
+    out
+}
+
+pub fn SessionLog.last_seq(log: SessionLog) -> u64 {
+    if log.events.len() == 0 { return 0 }
+    json_field_u64(log.events[log.events.len() - 1], "seq") ?? 0
+}
+
+pub fn SessionLog.append(mut log: SessionLog, event_type: str, data: std.json.Value, now: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    if log.sealed { fail sealed_error("session log is sealed") }
+    let seq = log.last_seq() + 1
+    let stored = if log.redact { redact_json(data, log.secrets) } else { data }
+    let event = std.json.object()
+    event.push("seq", json_u64(seq))
+    event.push("ts", json_str(now))
+    event.push("type", json_str(event_type))
+    event.push("data", stored)
+    let value = event.finish()
+    let line = std.json.encode(value)
+    log.events.push(value.clone())
+    if log.path is .Some(path) { append_line(path, line)? }
+    value
+}
+
+/// Events whose `type` equals `event_type`, in log order.
+pub fn SessionLog.find(log: SessionLog, event_type: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for event in log.events {
+        if (json_field_str(event, "type") ?? "") == event_type { out.push(event.clone()) }
+    }
+    out
+}
+
+pub fn SessionLog.last_of_type(log: SessionLog, event_type: str) -> Option<std.json.Value> {
+    loop (i: u64 = log.events.len()) {
+        if i == 0 { break .None }
+        let event = log.events[i - 1]
+        if (json_field_str(event, "type") ?? "") == event_type { break .Some(event.clone()) }
+        continue(i - 1)
+    }
+}
+
+pub fn SessionLog.seal(mut log: SessionLog, now: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    if log.sealed {
+        return log.last_of_type("session/seal") ?? .Null
+    }
+    if log.last_of_type("session/seal") is .Some(existing) {
+        log.sealed = true
+        return existing
+    }
+    let derived = try { derive_messages(log.entries(), ValidateOptions {})? } catch { DeriveError { message, .. } => fail derive_fail(message) }
+    let data = std.json.object()
+    data.push("finalDerivedHash", json_str(payload_fingerprint(derived)))
+    let event = log.append("session/seal", data.finish(), now)?
+    log.sealed = true
+    event
+}
+
+pub fn SessionLog.validate(log: SessionLog, options: ValidateOptions) -> ValidateReport {
+    validate_replay(log.entries(), options)
+}

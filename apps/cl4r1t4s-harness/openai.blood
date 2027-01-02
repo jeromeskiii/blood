@@ -1,0 +1,254 @@
+namespace clh
+
+pub struct OpenAiLlm {
+    pub base_url: str
+    pub api_key: str
+    pub model: str
+    pub http: ScriptedHttp
+    pub extra_headers: Vec<HttpHeader>
+    pub live: bool = false
+}
+
+pub fn OpenAiLlm.new(api_key: str, model: str, move http: ScriptedHttp) -> OpenAiLlm {
+    OpenAiLlm {
+        base_url: "https://api.openai.com/v1",
+        api_key: api_key.clone(),
+        model: model.clone(),
+        http,
+        extra_headers: Vec.new(),
+        live: false,
+    }
+}
+
+/// Live OpenAI adapter. POSTs go through the provided `http.Client`.
+pub fn OpenAiLlm.live(api_key: str, model: str) -> OpenAiLlm {
+    let llm = OpenAiLlm.new(api_key, model, ScriptedHttp.new(Vec.new()))
+    llm.live = true
+    llm
+}
+
+priv fn trim_slash(url: str) -> str {
+    if url.ends_with("/") && url.len() > 0 { url[0..url.len() - 1].clone() } else { url.clone() }
+}
+
+priv fn openai_headers(llm: OpenAiLlm) -> Vec<HttpHeader> {
+    let headers: Vec<HttpHeader> = Vec.new()
+    headers.push(header("content-type", "application/json"))
+    headers.push(header("authorization", "Bearer ${llm.api_key}"))
+    for extra in llm.extra_headers { headers.push(header(extra.name, extra.value)) }
+    headers
+}
+
+priv fn openai_messages(messages: Vec<Message>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for msg in messages {
+        let obj = std.json.object()
+        if msg.role == "assistant" {
+            obj.push("role", json_str("assistant"))
+            if msg.content.is_empty() { obj.push("content", json_null()) } else { obj.push("content", json_str(msg.content)) }
+            if msg.tool_calls is .Some(calls) {
+                if calls.len() > 0 {
+                    let tool_calls: Vec<std.json.Value> = Vec.new()
+                    for call in calls {
+                        let fn_obj = std.json.object()
+                        fn_obj.push("name", json_str(call.name))
+                        fn_obj.push("arguments", json_str(call.args_raw))
+                        let one = std.json.object()
+                        one.push("id", json_str(call.id))
+                        one.push("type", json_str("function"))
+                        one.push("function", fn_obj.finish())
+                        tool_calls.push(one.finish())
+                    }
+                    obj.push("tool_calls", json_list(tool_calls))
+                }
+            }
+        } else if msg.role == "tool" {
+            obj.push("role", json_str("tool"))
+            obj.push("tool_call_id", json_opt_str(msg.tool_call_id))
+            obj.push("content", json_str(msg.content))
+        } else {
+            obj.push("role", json_str(msg.role))
+            obj.push("content", json_str(msg.content))
+        }
+        items.push(obj.finish())
+    }
+    json_list(items)
+}
+
+priv fn openai_tools(tools: Vec<LlmTool>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for tool in tools {
+        let fn_obj = std.json.object()
+        fn_obj.push("name", json_str(tool.name))
+        fn_obj.push("description", json_str(tool.description))
+        fn_obj.push("parameters", tool.parameters)
+        let one = std.json.object()
+        one.push("type", json_str("function"))
+        one.push("function", fn_obj.finish())
+        items.push(one.finish())
+    }
+    json_list(items)
+}
+
+priv fn openai_map_status(status: u64, body: str) -> LlmError {
+    if status == 401 || status == 403 {
+        return llm_status(LLM_AUTH, "auth failed (${status}): ${clip_llm_text(body, 200)}", status)
+    }
+    if status == 429 { return llm_status(LLM_RATE_LIMIT, "rate limited (429)", status) }
+    if status >= 500 { return llm_status(LLM_SERVER, "server error (${status})", status) }
+    let needles: Vec<str> = Vec.new()
+    needles.push("context_length")
+    needles.push("maximum context")
+    needles.push("too many tokens")
+    needles.push("context window")
+    if text_has_any(body, needles) {
+        return llm_status(LLM_CONTEXT_OVERFLOW, "context overflow (${status})", status)
+    }
+    llm_status(LLM_INVALID_REQUEST, "request failed (${status}): ${clip_llm_text(body, 200)}", status)
+}
+
+priv fn json_u64_or(value: std.json.Value, key: str) -> u64 {
+    json_field_u64(value, key) ?? 0
+}
+
+priv fn openai_usage(json: std.json.Value) -> LlmUsage {
+    let usage = json_field(json, "usage") ?? .Null
+    let cached = if json_field(usage, "prompt_tokens_details") is .Some(details) {
+        json_u64_or(details, "cached_tokens")
+    } else {
+        0
+    }
+    LlmUsage {
+        input_tokens: json_u64_or(usage, "prompt_tokens"),
+        output_tokens: json_u64_or(usage, "completion_tokens"),
+        cache_read_tokens: cached,
+        cache_write_tokens: 0,
+    }
+}
+
+priv fn parse_openai_sse(body: str) -> LlmOutcome {
+    let events: Vec<LlmEvent> = Vec.new()
+    let usage: Option<LlmUsage> = .None
+    let finish_reason: Option<str> = .None
+    let saw_done = false
+    let seen_tools = Set.new<u64>()
+    for raw_line in body.split("\n") {
+        let line = raw_line.trim()
+        if !line.starts_with("data:") { continue }
+        let payload = line[5..line.len()].trim()
+        if payload == "[DONE]" {
+            saw_done = true
+            continue
+        }
+        let json = try { std.json.decode<std.json.Value>(payload)? } catch { std.json.Bad { .. } => continue }
+        if json_field(json, "usage") is .Some(_) { usage = .Some(openai_usage(json)) }
+        let choice = try { std.json.Value.at(json_field(json, "choices") ?? .Null, 0)? } catch { NotFound { .. } => continue }
+        if json_field_str(choice, "finish_reason") is .Some(reason) { finish_reason = .Some(reason) }
+        let delta = json_field(choice, "delta") ?? .Null
+        if json_field_str(delta, "content") is .Some(text) {
+            if text.len() > 0 { events.push(.TextDelta { text }) }
+        }
+        if json_field(delta, "tool_calls") is .Some(calls) {
+            match calls {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let tc = items.get(i)
+                        let index = json_field_u64(tc, "index") ?? 0
+                        let emitted = seen_tools.contains(index)
+                        let id: Option<str> = if json_field_str(tc, "id") is .Some(given) {
+                            .Some(given)
+                        } else if emitted {
+                            .None
+                        } else {
+                            .Some("call_${index}")
+                        }
+                        let func = json_field(tc, "function") ?? .Null
+                        let name = json_field_str(func, "name")
+                        let args = json_field_str(func, "arguments") ?? ""
+                        events.push(.ToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            args_raw_delta: .Some(args),
+                            args_raw: .None,
+                        })
+                        seen_tools.insert(index)
+                    }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+            }
+        }
+    }
+    if finish_reason is .None && !saw_done {
+        return LlmOutcome { events, error: .Some(llm_error(LLM_STREAM_DROP, "stream ended before finish")) }
+    }
+    if usage is .Some(given) { events.push(.Usage { usage: given }) }
+    events.push(.Finish { reason: finish_reason ?? "stop", error: .None })
+    LlmOutcome { events, error: .None }
+}
+
+pub fn OpenAiLlm.stream(mut llm: OpenAiLlm, request: LlmRequest) -> LlmOutcome needs { http.Client } {
+    if request.aborted {
+        return LlmOutcome { events: Vec.new(), error: .Some(llm_error(LLM_ABORTED, "request aborted")) }
+    }
+    let body = std.json.object()
+    body.push("model", json_str(request.model ?? llm.model))
+    body.push("messages", openai_messages(request.messages))
+    body.push("stream", json_bool(true))
+    let opts = std.json.object()
+    opts.push("include_usage", json_bool(true))
+    body.push("stream_options", opts.finish())
+    if request.tools.len() > 0 { body.push("tools", openai_tools(request.tools)) }
+    let url = "${trim_slash(llm.base_url)}/chat/completions"
+    let reply = try { llm_http_post(mut llm.http, llm.live, url, move openai_headers(llm), std.json.encode(body.finish()))? } catch {
+        LlmError { code, message, status, retry_after_ms } => {
+            return LlmOutcome { events: Vec.new(), error: .Some(LlmError { code, message, status, retry_after_ms }) }
+        },
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        return LlmOutcome { events: Vec.new(), error: .Some(openai_map_status(reply.status, reply.body)) }
+    }
+    parse_openai_sse(reply.body)
+}
+
+priv fn openai_complete(mut llm: OpenAiLlm, messages: std.json.Value) -> str needs { http.Client } fails { LlmError } {
+    let body = std.json.object()
+    body.push("model", json_str(llm.model))
+    body.push("messages", messages)
+    let url = "${trim_slash(llm.base_url)}/chat/completions"
+    let reply = llm_http_post(mut llm.http, llm.live, url, move openai_headers(llm), std.json.encode(body.finish()))?
+    if reply.status < 200 || reply.status >= 300 { fail openai_map_status(reply.status, reply.body) }
+    let json = try { std.json.decode<std.json.Value>(reply.body)? } catch { std.json.Bad { .. } => fail llm_error(LLM_INVALID_REQUEST, "openai completion is not JSON") }
+    let choice = try { std.json.Value.at(json_field(json, "choices") ?? .Null, 0)? } catch { NotFound { .. } => return "" }
+    let message = json_field(choice, "message") ?? .Null
+    json_field_str(message, "content") ?? ""
+}
+
+pub fn OpenAiLlm.summarize(mut llm: OpenAiLlm, request: LlmRequest) -> str needs { http.Client } fails { LlmError } {
+    let prompt = "Summarize the following conversation for a coding agent. Keep concrete file paths, decisions, tool outcomes and unresolved tasks. Be concise.\n\n${std.json.encode(messages_json(request.messages))}"
+    let messages: Vec<std.json.Value> = Vec.new()
+    let sys = std.json.object()
+    sys.push("role", json_str("system"))
+    sys.push("content", json_str("You summarize agent session histories into a compact running summary."))
+    messages.push(sys.finish())
+    let user = std.json.object()
+    user.push("role", json_str("user"))
+    user.push("content", json_str(prompt))
+    messages.push(user.finish())
+    openai_complete(mut llm, json_list(messages))?
+}
+
+pub fn OpenAiLlm.repair_tool_args(mut llm: OpenAiLlm, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str needs { http.Client } fails { LlmError } {
+    let prompt = "Repair the JSON arguments for tool \"${tool_name}\". Schema: ${std.json.encode(schema)}.\nInvalid arguments: ${raw_args}\nValidation errors: ${std.json.encode(errors)}\nReturn only valid JSON."
+    let messages: Vec<std.json.Value> = Vec.new()
+    let sys = std.json.object()
+    sys.push("role", json_str("system"))
+    sys.push("content", json_str("You fix tool call arguments. Output only JSON, no prose."))
+    messages.push(sys.finish())
+    let user = std.json.object()
+    user.push("role", json_str("user"))
+    user.push("content", json_str(prompt))
+    messages.push(user.finish())
+    let text = openai_complete(mut llm, json_list(messages))?
+    extract_json_object(text)
+}

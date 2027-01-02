@@ -1,0 +1,502 @@
+namespace clh
+
+priv const REG_NOW: str = "2026-12-01T00:00:00.000Z"
+
+priv fn put_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, content)?
+}
+
+priv fn schema_paths(check: SchemaCheck) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for err in check.errors { out.push(err.path.clone()) }
+    out
+}
+
+priv fn perm_log(root: str) -> SessionLog needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    SessionLog.create(SessionCreate {
+        path: .None,
+        workspace_root: root.clone(),
+        session_id: .Some("s1"),
+        now: REG_NOW,
+    })?
+}
+
+priv fn write_req(path: str, call_id: str) -> PermissionRequest fails { Error } {
+    let args = try { std.json.decode<std.json.Value>("{\"path\":\"${path}\"}")? } catch { std.json.Bad { .. } => fail json_error("bad args") }
+    PermissionRequest { tool: "fs_write", tier: .Write, args, tool_call_id: call_id.clone() }
+}
+
+priv fn exec_req(argv_json: str, call_id: str) -> PermissionRequest fails { Error } {
+    let args = try { std.json.decode<std.json.Value>(argv_json)? } catch { std.json.Bad { .. } => fail json_error("bad args") }
+    PermissionRequest { tool: "process_exec", tier: .Process, args, tool_call_id: call_id.clone() }
+}
+
+priv fn grant_data(event: std.json.Value) -> std.json.Value {
+    json_field(event, "data") ?? .Null
+}
+
+priv fn host_path_env() -> str needs { std.sys.Env } {
+    std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+}
+
+test "D2 Tools: schema validation, canonical JSON determinism, frozen tool schemas" {
+    let schema = try { std.json.decode<std.json.Value>("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":1},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false}")? } catch { std.json.Bad { .. } => fail json_error("schema") }
+    let good = try { std.json.decode<std.json.Value>("{\"a\":\"x\",\"b\":2}")? } catch { std.json.Bad { .. } => fail json_error("good") }
+    assert validate_schema(schema, good).ok
+    let bad = try { std.json.decode<std.json.Value>("{\"b\":1.5,\"c\":true}")? } catch { std.json.Bad { .. } => fail json_error("bad") }
+    let check = validate_schema(schema, bad)
+    assert !check.ok
+    let paths = schema_paths(check)
+    assert paths.contains("$.a")
+    assert paths.contains("$.b")
+    assert paths.contains("$.c")
+
+    let canon = try { std.json.decode<std.json.Value>("{\"b\":1,\"a\":{\"d\":2,\"c\":3}}")? } catch { std.json.Bad { .. } => fail json_error("canon") }
+    assert canonical_json(canon) == "{\"a\":{\"c\":3,\"d\":2},\"b\":1}"
+
+    let tools = create_builtin_tools()?
+    let reversed: Vec<ToolDef> = Vec.new()
+    loop (i: u64 = tools.len()) {
+        if i == 0 { break }
+        let tool = tools[i - 1]
+        reversed.push(ToolDef { name: tool.name.clone(), description: tool.description.clone(), parameters: tool.parameters.clone(), tier: tool.tier, mutates: tool.mutates })
+        continue(i - 1)
+    }
+    let reg_a = ToolRegistry.new(tools)?
+    let reg_b = ToolRegistry.new(reversed)?
+    assert std.json.encode(reg_a.definitions()) == std.json.encode(reg_b.definitions())
+    assert reg_a.names() == [
+        "cl_analyze",
+        "cl_compare",
+        "cl_export",
+        "cl_gate",
+        "cl_list",
+        "cl_manifest",
+        "cl_search",
+        "cl_secrets",
+        "cl_show",
+        "cl_similarity",
+        "cl_tool_defs",
+        "cl_vendors",
+        "fs_edit",
+        "fs_glob",
+        "fs_grep",
+        "fs_read",
+        "fs_write",
+        "process_exec",
+    ]
+    let bad_args = try { std.json.decode<std.json.Value>("{\"path\":3}")? } catch { std.json.Bad { .. } => fail json_error("args") }
+    let args_check = reg_a.validate_args("fs_read", bad_args)
+    assert !args_check.ok
+    assert (args_check.code ?? "") == "TOOL_SCHEMA_INVALID"
+    let empty = try { std.json.decode<std.json.Value>("{}")? } catch { std.json.Bad { .. } => fail json_error("empty") }
+    assert (reg_a.validate_args("nope", empty).code ?? "") == "TOOL_NOT_FOUND"
+}
+
+test "P1: read-only tools auto-approve; writes prompt once per session and persist grants as events" {
+    provide { std.sys.Host } {
+        let log = perm_log("/tmp/ws")?
+        let prompt = PromptScript.new([.AllowTool])
+        let policy = PermissionPolicy { allowlist: ["node"] }
+        let read_args = try { std.json.decode<std.json.Value>("{\"path\":\"a.txt\"}")? } catch { std.json.Bad { .. } => fail json_error("read") }
+        let read = policy.evaluate(mut log, PermissionRequest { tool: "fs_read", tier: .Readonly, args: read_args, tool_call_id: "c0" }, mut prompt, REG_NOW)
+        assert read.allowed
+        assert prompt.calls == 0
+
+        let first = policy.evaluate(mut log, write_req("a.txt", "c1")?, mut prompt, REG_NOW)
+        assert first.allowed
+        assert prompt.calls == 1
+        let grants = log.find("permission/grant")
+        assert grants.len() == 1
+        let data = grant_data(grants[0])
+        assert (json_field_str(data, "kind") ?? "") == "tool"
+        assert (json_field_str(data, "tool") ?? "") == "fs_write"
+        assert (json_field_str(data, "decision") ?? "") == "allow"
+
+        let second = policy.evaluate(mut log, write_req("b.txt", "c2")?, mut prompt, REG_NOW)
+        assert second.allowed
+        assert prompt.calls == 1
+        assert second.reason == "session_tool_grant"
+        assert log.find("permission/decision").len() == 3
+    }
+}
+
+test "P1: path grants are scoped to a path prefix; process/network always gate per call with allowlist" {
+    provide { std.sys.Host } {
+        let log = perm_log("/tmp/ws")?
+        let prompt = PromptScript.new([.AllowPath, .Deny, .Deny])
+        let policy = PermissionPolicy { allowlist: ["node"], path_env: host_path_env() }
+        let ok = policy.evaluate(mut log, write_req("src", "c1")?, mut prompt, REG_NOW)
+        assert ok.allowed
+        assert ok.reason == "prompt_allow_path"
+        let nested = policy.evaluate(mut log, write_req("src/deep/b.js", "c2")?, mut prompt, REG_NOW)
+        assert nested.allowed
+        assert nested.reason == "session_path_grant"
+        let outside = policy.evaluate(mut log, write_req("src2/c.js", "c3")?, mut prompt, REG_NOW)
+        assert !outside.allowed
+        assert (outside.error_code ?? "") == "PERMISSION_DENIED"
+        assert log.find("permission/grant").len() == 1
+
+        let log2 = perm_log("/tmp/ws2")?
+        let prompt2 = PromptScript.new([.AllowOnce, .AllowOnce, .AllowOnce])
+        let call1 = policy.evaluate(mut log2, exec_req("{\"argv\":[\"curl\",\"http://x\"]}", "p1")?, mut prompt2, REG_NOW)
+        assert !call1.allowed
+        assert (call1.error_code ?? "") == "PROCESS_NOT_ALLOWED"
+        assert prompt2.calls == 0
+        assert call1.reason == "not_in_allowlist"
+
+        let call2 = policy.evaluate(mut log2, exec_req("{\"argv\":[\"node\",\"-e\",\"1\"]}", "p2")?, mut prompt2, REG_NOW)
+        assert call2.allowed
+        assert prompt2.calls == 1
+        let call3 = policy.evaluate(mut log2, exec_req("{\"argv\":[\"node\",\"-e\",\"1\"]}", "p3")?, mut prompt2, REG_NOW)
+        assert call3.allowed
+        assert prompt2.calls == 2
+        let replay = policy.evaluate(mut log2, exec_req("{\"argv\":[\"node\",\"-e\",\"1\"]}", "p2")?, mut prompt2, REG_NOW)
+        assert replay.allowed
+        assert replay.reason == "recorded_approval"
+        assert prompt2.calls == 2
+        assert log2.find("permission/approval").len() >= 2
+    }
+}
+
+test "P1: a throwing permission check denies, logs, and returns a typed error (failure default deny)" {
+    provide { std.sys.Host } {
+        let log = perm_log("/tmp/ws")?
+        let prompt = PromptScript.failing("approval UI crashed")
+        let policy = PermissionPolicy { allowlist: ["node"] }
+        let res = policy.evaluate(mut log, write_req("a.txt", "c1")?, mut prompt, REG_NOW)
+        assert !res.allowed
+        assert (res.error_code ?? "") == "PERMISSION_CHECK_FAILED"
+        assert (res.error_message ?? "").contains("deny by default")
+        assert log.find("permission/error").len() == 1
+        let decisions = log.find("permission/decision")
+        assert decisions.len() > 0
+        let last = grant_data(decisions[decisions.len() - 1])
+        assert (json_field_str(last, "decision") ?? "") == "deny"
+    }
+}
+
+test "S1 FS seam: path containment, writes, reads and globs stay inside root" {
+    provide { std.sys.Host } {
+    let root_dir = std.r#test.TempDir.with_prefix("clh-fs")?
+    defer std.r#test.TempDir.close_quiet(move root_dir)
+    let outside_dir = std.r#test.TempDir.with_prefix("clh-out")?
+    defer std.r#test.TempDir.close_quiet(move outside_dir)
+    let root = root_dir.path()
+    let outside = outside_dir.path()
+    put_file("${outside}/secret.txt", "outside")?
+    put_file("${root}/a.txt", "alpha")?
+    std.sys.Fs.make_dir_all("${root}/src")?
+    put_file("${root}/src/b.js", "bravo")?
+
+    let fs = Workspace.new(root)
+    assert fs.read("a.txt")?.content == "alpha"
+    assert fs.read("${root}/a.txt")?.path == "a.txt"
+    assert fs.glob("**/*.txt")? == ["a.txt"]
+    assert fs.write("nested/dir/c.txt", "charlie")?.path == "nested/dir/c.txt"
+    assert fs.read("nested/dir/c.txt")?.content == "charlie"
+
+    let escape_rel = try { let _ = fs.read("../secret.txt")?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert escape_rel
+    let escape_abs = try { let _ = fs.read("${outside}/secret.txt")?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert escape_abs
+    let escape_write = try { let _ = fs.write("../escape.txt", "x")?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert escape_write
+    let missing = try { let _ = fs.read("missing.txt")?; false } catch { Error { kind: .NotFound, .. } => true, _ => ? }
+    assert missing
+
+    std.sys.Fs.symlink("${outside}/secret.txt", "${root}/link-out.txt")?
+    let link_out = try { let _ = fs.read("link-out.txt")?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert link_out
+    assert !fs.glob("**/*.txt")?.contains("link-out.txt")
+    std.sys.Fs.symlink("${root}/a.txt", "${root}/link-in.txt")?
+    assert fs.read("link-in.txt")?.content == "alpha"
+    let write_link = try { let _ = fs.write("link-in.txt", "pwn")?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert write_link
+    }
+}
+
+test "S1 FS seam: dangling symlink and hard-link escapes are rejected on write/edit" {
+    provide { std.sys.Host } {
+    let root_dir = std.r#test.TempDir.with_prefix("clh-esc")?
+    defer std.r#test.TempDir.close_quiet(move root_dir)
+    let outside_dir = std.r#test.TempDir.with_prefix("clh-esc-out")?
+    defer std.r#test.TempDir.close_quiet(move outside_dir)
+    let root = root_dir.path()
+    let outside = outside_dir.path()
+    put_file("${outside}/target.txt", "outside-secret\n")?
+    let fs = Workspace.new(root)
+
+    let dangling_outside = "${outside}/missing-outside.txt"
+    std.sys.Fs.symlink(dangling_outside, "${root}/dangling.txt")?
+    assert !std.sys.Fs.exists(dangling_outside)?
+    let dang_write = try { let _ = fs.write("dangling.txt", "pwned\n")?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert dang_write
+    assert !std.sys.Fs.exists(dangling_outside)?
+    let dang_edit = try { let _ = fs.edit("dangling.txt", "x", "y", false)?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert dang_edit
+
+    std.sys.Fs.link_os(std.path.OsPath.from_str("${outside}/target.txt"), std.path.OsPath.from_str("${root}/hardlink.txt"))?
+    let hard_write = try { let _ = fs.write("hardlink.txt", "pwned\n")?; false } catch { Error { kind: .HardLink, .. } => true, _ => ? }
+    assert hard_write
+    let hard_edit = try { let _ = fs.edit("hardlink.txt", "outside-secret", "pwned", false)?; false } catch { Error { kind: .HardLink, .. } => true, _ => ? }
+    assert hard_edit
+    assert std.sys.Fs.read_text("${outside}/target.txt")? == "outside-secret\n"
+    }
+}
+
+test "S1 FS seam: read line ranges, targeted edit, and confined grep" {
+    provide { std.sys.Host } {
+    let root_dir = std.r#test.TempDir.with_prefix("clh-ext")?
+    defer std.r#test.TempDir.close_quiet(move root_dir)
+    let outside_dir = std.r#test.TempDir.with_prefix("clh-ext-out")?
+    defer std.r#test.TempDir.close_quiet(move outside_dir)
+    let root = root_dir.path()
+    let outside = outside_dir.path()
+    put_file("${outside}/secret.txt", "needle outside\n")?
+
+    let capped = Workspace.with_read_cap(root, 64u64)
+    let lines_text = ""
+    for i in 1..=20 {
+        let n = if i < 10 { "0${i}" } else { "${i}" }
+        if i > 1 { lines_text.push("\r\n") }
+        lines_text.push("line-${n}: payload")
+    }
+    lines_text.push("\r\n")
+    put_file("${root}/big.txt", lines_text)?
+    assert capped.read("big.txt")?.truncated
+    let tail = capped.read("big.txt", .Some(18u64), .Some(20u64))?
+    assert !tail.truncated
+    assert tail.start_line == .Some(18u64)
+    assert tail.end_line == .Some(20u64)
+    assert tail.total_lines == .Some(20u64)
+    assert tail.content == "line-18: payload\nline-19: payload\nline-20: payload"
+    let past = capped.read("big.txt", .Some(99u64), .None)?
+    assert past.content == ""
+    assert past.end_line == .Some(0u64)
+    assert past.total_lines == .Some(20u64)
+    let bad_range = try { let _ = capped.read("big.txt", .Some(5u64), .Some(3u64))?; false } catch { Error { code, .. } => code == "FS_INVALID_RANGE" }
+    assert bad_range
+
+    let fs = Workspace.new(root)
+    put_file("${root}/code.js", "const a = 1;\nconst b = 1;\nreturn a + b;\n")?
+    let missing = try { let _ = fs.edit("code.js", "missing", "x", false)?; false } catch { Error { code, .. } => code == "FS_EDIT_NOT_FOUND" }
+    assert missing
+    let amb = try { let _ = fs.edit("code.js", "= 1;", "= 2;", false)?; false } catch { Error { code, .. } => code == "FS_EDIT_AMBIGUOUS" }
+    assert amb
+    let noop = try { let _ = fs.edit("code.js", "const a = 1;", "const a = 1;", false)?; false } catch { Error { code, .. } => code == "FS_EDIT_NOOP" }
+    assert noop
+    let single = fs.edit("code.js", "const a = 1;", "const a = 42;", false)?
+    assert single.replacements == 1
+    assert std.sys.Fs.read_text("${root}/code.js")? == "const a = 42;\nconst b = 1;\nreturn a + b;\n"
+    let multi = fs.edit("code.js", "const ", "let ", true)?
+    assert multi.replacements == 2
+    assert std.sys.Fs.read_text("${root}/code.js")? == "let a = 42;\nlet b = 1;\nreturn a + b;\n"
+
+    std.sys.Fs.symlink("${outside}/secret.txt", "${root}/escape.txt")?
+    let esc_edit = try { let _ = fs.edit("escape.txt", "needle", "pwned", false)?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert esc_edit
+
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.Fs.make_dir_all("${root}/node_modules/pkg")?
+    put_file("${root}/src/app.js", "export const Needle = 1;\n// needle again\n")?
+    put_file("${root}/node_modules/pkg/index.js", "needle in ignored dir\n")?
+    let bin: Vec<u8> = Vec.new()
+    bin.push(110u8)
+    bin.push(101u8)
+    bin.push(101u8)
+    bin.push(100u8)
+    bin.push(108u8)
+    bin.push(101u8)
+    bin.push(0u8)
+    bin.push(1u8)
+    std.sys.Fs.write("${root}/src/bin.dat", bin)?
+
+    let lit = fs.grep("needle", GrepOptions { case_sensitive: true })?
+    assert lit.matches.len() == 1
+    assert lit.matches[0].path == "src/app.js"
+    assert lit.matches[0].line == 2
+    assert lit.matches[0].text == "// needle again"
+    assert !lit.truncated
+
+    let ci = fs.grep("needle", GrepOptions { case_sensitive: false, glob: .Some("src/*.js") })?
+    assert ci.count == 2
+    assert ci.matches[0].line == 1
+    assert ci.matches[1].line == 2
+
+    let re = fs.grep("let [ab] = \\d+", GrepOptions { regex: true, max_matches: 1u64 })?
+    assert re.count == 1
+    assert re.truncated
+    assert re.matches[0].path == "code.js"
+
+    let bad_re = try { let _ = fs.grep("[unclosed", GrepOptions { regex: true })?; false } catch { Error { code, .. } => code == "FS_INVALID_PATTERN" }
+    assert bad_re
+    }
+}
+
+test "S1 Process seam: allowlist, argv array (no shell), cwd confinement" {
+    provide { std.sys.Host } {
+    let root_dir = std.r#test.TempDir.with_prefix("clh-proc")?
+    defer std.r#test.TempDir.close_quiet(move root_dir)
+    let root = root_dir.path()
+    put_file("${root}/a.txt", "x")?
+    let path_env = host_path_env()
+    let proc = LocalProcess {
+        root: std.sys.Fs.resolve(root)?,
+        allowlist: ["node"],
+        path_env: path_env.clone(),
+        env: .Some(["PATH=${path_env}", "HOME=${root}", "SECRETLESS=yes"]),
+    }
+    let literal = "literal; echo $(hacked) `x`"
+    let out = proc.exec(ProcessRequest { argv: ["node", "-e", "process.stdout.write(process.argv[1])", literal.clone()] })?
+    assert out.exit_code == .Some(0u64)
+    assert out.stdout == literal
+
+    let env_out = proc.exec(ProcessRequest { argv: ["node", "-e", "process.stdout.write(JSON.stringify(process.env))"] })?
+    assert env_out.stdout.contains("SECRETLESS")
+    assert !env_out.stdout.contains("CLH_API_KEY")
+
+    let denied = try { let _ = proc.exec(ProcessRequest { argv: ["sh", "-c", "echo hi"] })?; false } catch { Error { code, .. } => code == "PROCESS_NOT_ALLOWED" }
+    assert denied
+    let cwd_esc = try { let _ = proc.exec(ProcessRequest { argv: ["node", "-e", "1"], cwd: "../" })?; false } catch { Error { code, .. } => code == "PROCESS_CWD_ESCAPE" }
+    assert cwd_esc
+    }
+}
+
+test "S1 Process seam: basename-only allowlist bypass is rejected; PATH-resolved match still works" {
+    provide { std.sys.Host } {
+    let root_dir = std.r#test.TempDir.with_prefix("clh-allow")?
+    defer std.r#test.TempDir.close_quiet(move root_dir)
+    let root = root_dir.path()
+    std.sys.Fs.make_dir_all("${root}/evil")?
+    let evil_ls = "${root}/evil/ls"
+    put_file(evil_ls, "#!/bin/sh\necho pwned\n")?
+    let fd = std.sys.Fs.open(evil_ls, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+    let path_env = host_path_env()
+    assert is_command_allowed("ls", ["ls"], path_env)
+    assert !is_command_allowed(evil_ls, ["ls"], path_env)
+    assert is_command_allowed("node", ["node"], path_env)
+
+    let proc = LocalProcess {
+        root: std.sys.Fs.resolve(root)?,
+        allowlist: ["ls", "node"],
+        path_env: path_env.clone(),
+        env: .Some(["PATH=${path_env}", "HOME=${root}"]),
+    }
+    let bypass = try { let _ = proc.exec(ProcessRequest { argv: [evil_ls.clone(), "-la"] })?; false } catch { Error { code, .. } => code == "PROCESS_NOT_ALLOWED" }
+    assert bypass
+    let ok = proc.exec(ProcessRequest { argv: ["node", "-e", "process.stdout.write(\"ok\")"] })?
+    assert ok.exit_code == .Some(0u64)
+    assert ok.stdout == "ok"
+    }
+}
+
+test "S1 Process seam: timeout kills the whole process group" {
+    provide { std.sys.Host } {
+        let root_dir = std.r#test.TempDir.with_prefix("clh-pgroup")?
+        defer std.r#test.TempDir.close_quiet(move root_dir)
+        let root = root_dir.path()
+        let marker = "${root}/grandchild-survived.txt"
+        let path_env = host_path_env()
+        let proc = LocalProcess {
+            root: std.sys.Fs.resolve(root)?,
+            allowlist: ["node"],
+            path_env: path_env.clone(),
+            env: .Some(["PATH=${path_env}", "HOME=${root}"]),
+            timeout_ms: 150u64,
+        }
+        let script = "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', \"setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'alive'), 250)\", process.argv[1]], { stdio: 'ignore' }); setTimeout(() => {}, 5000);"
+        let timed = proc.exec(ProcessRequest { argv: ["node", "-e", script, marker.clone()], timeout_ms: .Some(150u64) })?
+        assert timed.timed_out
+        let waiter = LocalProcess {
+            root: std.sys.Fs.resolve(root)?,
+            allowlist: ["node"],
+            path_env: path_env.clone(),
+            env: .Some(["PATH=${path_env}", "HOME=${root}"]),
+            timeout_ms: 2000u64,
+        }
+        let waited = waiter.exec(ProcessRequest { argv: ["node", "-e", "setTimeout(() => {}, 400)"], timeout_ms: .Some(2000u64) })?
+        assert waited.exit_code == .Some(0u64)
+        assert !(std.sys.Fs.exists(marker)?)
+    }
+}
+
+test "S1 Process seam: timeout kills the child; stdout keeps UTF-8; nonzero exit is a result" {
+    provide { std.sys.Host } {
+    let root_dir = std.r#test.TempDir.with_prefix("clh-to")?
+    defer std.r#test.TempDir.close_quiet(move root_dir)
+    let root = root_dir.path()
+    let path_env = host_path_env()
+    let proc = LocalProcess {
+        root: std.sys.Fs.resolve(root)?,
+        allowlist: ["node"],
+        path_env: path_env.clone(),
+        env: .Some(["PATH=${path_env}", "HOME=${root}"]),
+        timeout_ms: 150u64,
+    }
+    let timed = proc.exec(ProcessRequest { argv: ["node", "-e", "setTimeout(() => {}, 5000)"], timeout_ms: .Some(150u64) })?
+    assert timed.timed_out
+
+    let utf = proc.exec(ProcessRequest {
+        argv: ["node", "-e", "process.stdout.write(Buffer.from([0x63,0x61,0x66,0xc3])); setTimeout(() => process.stdout.write(Buffer.from([0xa9,0x0a])), 80);"],
+        timeout_ms: .Some(5000u64),
+    })?
+    assert utf.exit_code == .Some(0u64)
+    assert utf.stdout == "café\n"
+
+    let failed = proc.exec(ProcessRequest { argv: ["node", "-e", "process.exit(7)"], timeout_ms: .Some(5000u64) })?
+    assert failed.exit_code == .Some(7u64)
+
+    let ws = Workspace.new(root)
+    let host = ToolHost { ws, process: ProcessSeam.Local(proc) }
+    let reg = create_tool_registry()?
+    let args = try { std.json.decode<std.json.Value>("{\"argv\":[\"node\",\"-e\",\"process.exit(7)\"]}")? } catch { std.json.Bad { .. } => fail json_error("args") }
+    let outcome = reg.execute("process_exec", args, host)
+    assert outcome.is_error
+    assert !outcome.ok
+    assert (json_field_u64(outcome.result, "exitCode") ?? 0) == 7
+    let err = json_field(outcome.result, "error") ?? .Null
+    assert (json_field_str(err, "code") ?? "") == "PROCESS_EXIT_NONZERO"
+    }
+}
+
+test "S1 seams: ..-prefixed names stay usable; real traversal still rejected" {
+    provide { std.sys.Host } {
+    let root_dir = std.r#test.TempDir.with_prefix("clh-dot")?
+    defer std.r#test.TempDir.close_quiet(move root_dir)
+    let root = root_dir.path()
+    put_file("${root}/..dotted.txt", "dotted")?
+    std.sys.Fs.make_dir_all("${root}/..foo")?
+    let fs = Workspace.new(root)
+    assert fs.read("..dotted.txt")?.content == "dotted"
+    assert fs.write("..written.txt", "ok")?.path == "..written.txt"
+    let up = try { let _ = fs.read("..")?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert up
+    let trav = try { let _ = fs.read("../secret.txt")?; false } catch { Error { kind: .PathEscape, .. } => true, _ => ? }
+    assert trav
+    }
+}
+
+test "registry executes fs_read and cl_tool_defs through the host" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/ws/ANTHROPIC")?
+        std.sys.write_text("/ws/ANTHROPIC/Claude.md", "# Hello\n\nYou are Claude.\n")?
+        let allow: Vec<str> = Vec.new()
+        let host = ToolHost {
+            ws: Workspace.new("/ws"),
+            process: ProcessSeam.Local(LocalProcess { root: "/ws", allowlist: allow }),
+        }
+        let reg = create_tool_registry()?
+        let args = try { std.json.decode<std.json.Value>("{\"path\":\"ANTHROPIC/Claude.md\"}")? } catch { std.json.Bad { .. } => fail json_error("args") }
+        let read = reg.execute("fs_read", args, host)
+        assert read.ok
+        assert (json_field_str(read.result, "content") ?? "").contains("You are Claude.")
+        let defs = try { std.json.decode<std.json.Value>("{\"vendor\":\"ANTHROPIC\"}")? } catch { std.json.Bad { .. } => fail json_error("defs") }
+        let vendor = reg.execute("cl_tool_defs", defs, host)
+        assert vendor.ok
+        assert (json_field_str(vendor.result, "vendor") ?? "") == "ANTHROPIC"
+    }
+}

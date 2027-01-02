@@ -1,0 +1,72 @@
+namespace clh
+
+/// Tool and filesystem failure kinds for the confined corpus seam.
+@derive(Copy, Eq)
+pub enum Error.Kind {
+    InvalidArgs,
+    NotFound,
+    PathEscape,
+    Io,
+    Malformed,
+    Json,
+    Regex,
+    Sealed,
+    Derive,
+    HardLink,
+    Process,
+}
+
+/// Main package error: a kind, a Node-compatible machine code, and a short message.
+pub struct Error {
+    pub kind: Error.Kind
+    pub code: str
+    pub message: str
+}
+
+pub fn invalid_args(message: str) -> Error {
+    Error { kind: .InvalidArgs, code: "TOOL_SCHEMA_INVALID", message: message.clone() }
+}
+
+pub fn fs_invalid(code: str, message: str) -> Error {
+    Error { kind: .InvalidArgs, code: code.clone(), message: message.clone() }
+}
+
+pub fn not_found(message: str) -> Error {
+    Error { kind: .NotFound, code: "FS_NOT_FOUND", message: message.clone() }
+}
+
+pub fn path_escape(message: str) -> Error {
+    Error { kind: .PathEscape, code: "FS_PATH_ESCAPE", message: message.clone() }
+}
+
+pub fn hard_link(message: str) -> Error {
+    Error { kind: .HardLink, code: "FS_HARD_LINK", message: message.clone() }
+}
+
+pub fn io_error(message: str) -> Error {
+    Error { kind: .Io, code: "FS_IO", message: message.clone() }
+}
+
+pub fn malformed(message: str) -> Error {
+    Error { kind: .Malformed, code: "TOOL_EXECUTION_FAILED", message: message.clone() }
+}
+
+pub fn json_error(message: str) -> Error {
+    Error { kind: .Json, code: "TOOL_EXECUTION_FAILED", message: message.clone() }
+}
+
+pub fn regex_error(message: str) -> Error {
+    Error { kind: .Regex, code: "FS_INVALID_PATTERN", message: message.clone() }
+}
+
+pub fn sealed_error(message: str) -> Error {
+    Error { kind: .Sealed, code: "SESSION_SEALED", message: message.clone() }
+}
+
+pub fn derive_fail(message: str) -> Error {
+    Error { kind: .Derive, code: "DERIVE_FAILED", message: message.clone() }
+}
+
+pub fn process_error(code: str, message: str) -> Error {
+    Error { kind: .Process, code: code.clone(), message: message.clone() }
+}
