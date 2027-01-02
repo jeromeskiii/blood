@@ -1,9 +1,13 @@
 /// `clh`: confined coding-agent harness for the CL4R1T4S prompt-transparency corpus.
-/// Corpus analysis, confined workspace FS, tool registry, permissions, session JSONL, LLM seam, turn loop, and CLI.
+/// Corpus analysis, confined workspace FS, tool registry, permissions, session JSONL, LLM seam, turn loop, CLI, and live HTTPS.
+/// Blood TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http`) is unaudited and not for production.
 Package {
     name: "clh"
     src: "."
     entry: "clh.main"
-    deps: [Dep { name: "regex" }]
+    deps: [
+        Dep { name: "regex" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
     ffi: Ffi {}
 }

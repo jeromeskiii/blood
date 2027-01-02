@@ -25,7 +25,7 @@ priv fn retry_wrap(move inner: MockLlm, max_attempts: u64, base_delay_ms: u64, r
     retry
 }
 
-priv fn collect_retry(mut retry: RetryLlm) -> Collected needs { std.sys.Clock, std.sys.Random } fails { LlmError } {
+priv fn collect_retry(mut retry: RetryLlm) -> Collected needs { std.sys.Clock, std.sys.Random, http.Client } fails { LlmError } {
     collect_outcome(retry.stream(empty_llm_request()))?
 }
 
@@ -57,7 +57,7 @@ priv fn tool_schema() -> std.json.Value fails { LlmError } {
 }
 
 test "E1: retryable 429/5xx back off with jitter, cap attempts, and log failed attempts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let script: Vec<MockItem> = Vec.new()
         script.push(mock_fail(LLM_SERVER, .Some(503)))
         script.push(mock_fail(LLM_RATE_LIMIT, .Some(429)))
@@ -91,7 +91,7 @@ test "E1: retryable 429/5xx back off with jitter, cap attempts, and log failed a
 }
 
 test "E1/K1: stream drop before any tool_use retries without duplicating buffered text" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let drop = mock_stream("DISCARDED-ATTEMPT")
         drop.fail = .Some(MockFail { code: LLM_STREAM_DROP, status: .None, message: .None, after_text: true, after_tool_use: false, after_index: .None })
         let script: Vec<MockItem> = Vec.new()
@@ -106,7 +106,7 @@ test "E1/K1: stream drop before any tool_use retries without duplicating buffere
 }
 
 test "E1: stream drop after tool_use is a repair event, not a naive retry" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let calls: Vec<MockCall> = Vec.new()
         calls.push(MockCall { id: .Some("c1"), name: "fs_read", args_raw: "{\"path\":\"a.txt\"}", split: true })
         let item = MockItem {
@@ -167,7 +167,7 @@ test "E1: stream drop after tool_use is a repair event, not a naive retry" {
 }
 
 test "K3: replay adapter fails closed on derivation mismatch and template version change" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let fixture = load_fixture("apps/cl4r1t4s-harness/fixtures/week1-hello.jsonl")?
         let template_fail = try {
             let _ = ReplayLlm.open(move fixture, .Some("different-template"), .None, false)?
@@ -212,6 +212,7 @@ test "K3: replay adapter fails closed on derivation mismatch and template versio
 }
 
 test "D2/K1: Anthropic adapter maps Messages SSE, wires cache breakpoints, and round-trips thinking" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let replies: Vec<HttpReply> = Vec.new()
     replies.push(HttpReply { status: 200, body: anthropic_sse() })
     let adapter = AnthropicLlm.new("anth-test-key", "claude-sonnet-5-5", move ScriptedHttp.new(move replies))
@@ -323,9 +324,11 @@ test "D2/K1: Anthropic adapter maps Messages SSE, wires cache breakpoints, and r
     let tool_block = try { std.json.Value.at(tool_content, 0)? } catch { NotFound { .. } => fail llm_error(LLM_INVALID_REQUEST, "tool block") }
     assert json_field_str(tool_block, "type") == .Some("tool_result")
     assert json_field_str(tool_block, "tool_use_id") == .Some("toolu_1")
+    }
 }
 
 test "E1: Anthropic adapter maps auth, rate-limit, server, and context errors" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let cases_status: Vec<u64> = [401, 429, 529, 400]
     let cases_body: Vec<str> = [
         "{\"error\":{\"type\":\"authentication_error\"}}",
@@ -358,9 +361,11 @@ test "E1: Anthropic adapter maps auth, rate-limit, server, and context errors" {
         }
         assert failed
     }
+    }
 }
 
 test "OpenAI adapter maps chat SSE text, tool deltas, and usage" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let body = ""
     body.push("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n")
     body.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n")
@@ -396,5 +401,70 @@ test "OpenAI adapter maps chat SSE text, tool deltas, and usage" {
         assert usage.cache_read_tokens == 3
     } else {
         assert false
+    }
+    }
+}
+
+test "live OpenAI adapter posts SSE through the HTTP client stub" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let body = ""
+        body.push("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n")
+        body.push("data: [DONE]\n")
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, body)
+        let adapter = OpenAiLlm.live("sk-live", "gpt-4o-mini")
+        let messages: Vec<Message> = Vec.new()
+        messages.push(llm_msg("user", "hi"))
+        let request = LlmRequest {
+            messages,
+            tools: Vec.new(),
+            cache_breakpoints: Vec.new(),
+            request_hash: .None,
+            payload_hash: .None,
+            model: .None,
+            max_tokens: .None,
+            aborted: false,
+        }
+        let collected = collect_outcome(adapter.stream(request))?
+        assert collected.text == "Hi"
+        assert collected.finish_reason == "stop"
+        assert adapter.http.calls.len() == 0
+    }
+}
+
+test "live OpenAI adapter maps a stubbed 401 to an auth error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 401, "{\"error\":{\"message\":\"bad key\"}}")
+        let adapter = OpenAiLlm.live("sk-live", "gpt-4o-mini")
+        let failed = try {
+            let _ = collect_outcome(adapter.stream(empty_llm_request()))?
+            false
+        } catch {
+            LlmError { code, status, .. } => code == LLM_AUTH && status == .Some(401),
+        }
+        assert failed
+    }
+}
+
+test "live OpenAI adapter maps a stub transport failure to a stream drop" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat/completions" }, http.RequestError.Connect { detail: "refused" })
+        let adapter = OpenAiLlm.live("sk-live", "gpt-4o-mini")
+        let failed = try {
+            let _ = collect_outcome(adapter.stream(empty_llm_request()))?
+            false
+        } catch {
+            LlmError { code, message, .. } => code == LLM_STREAM_DROP && message.contains("network error"),
+        }
+        assert failed
+    }
+}
+
+test "live Anthropic adapter posts Messages SSE through the HTTP client stub" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, anthropic_sse())
+        let adapter = AnthropicLlm.live("anth-live", "claude-sonnet-5-5")
+        let collected = collect_outcome(adapter.stream(empty_llm_request()))?
+        assert collected.text == "Reading"
+        assert collected.finish_reason == "tool_calls"
     }
 }

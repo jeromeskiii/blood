@@ -601,7 +601,7 @@ priv struct CliRun {
     priv seal: bool
 }
 
-priv fn run_cli_command(flags: CliFlags, run: CliRun) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { CliFail, std.sys.IoError } {
+priv fn run_cli_command(flags: CliFlags, run: CliRun) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, http.Client } fails { CliFail, std.sys.IoError } {
     let provider = run.provider.clone()
     let prompt = run.prompt.clone()
     let yes = run.yes
@@ -689,7 +689,7 @@ priv fn run_cli_command(flags: CliFlags, run: CliRun) -> u8 needs { std.sys.Fs, 
     exit
 }
 
-priv fn replay_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { CliFail, std.sys.IoError } {
+priv fn replay_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, http.Client } fails { CliFail, std.sys.IoError } {
     if flags.fixture is .None { fail cli_usage("replay requires --fixture <path>") }
     let yes = flags.yes ?? true
     run_cli_command(flags, CliRun { provider: "replay", prompt: cli_joined_prompt(flags), yes, assert_exhausted: true, seal: true })?
@@ -813,7 +813,7 @@ priv fn chat_exit_line(line: str) -> bool {
     cmd == "/exit" || cmd == "/quit" || cmd == "/q"
 }
 
-priv fn chat_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { CliFail, std.sys.IoError } {
+priv fn chat_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, http.Client } fails { CliFail, std.sys.IoError } {
     if flags.resume is .Some(path) {
         let log = try { SessionLog.open(path)? } catch { Error { message, .. } => fail cli_usage(message) }
         if log.sealed { fail cli_usage("cannot resume a sealed session") }
@@ -900,7 +900,12 @@ priv fn chat_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Proc
     if ok { CLI_OK } else { CLI_RUN_ERROR }
 }
 
-priv fn smoke_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn smoke_nonce() -> str needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(4)? } catch { std.os.Errno { .. } => return "SMOKE-00000000" }
+    "SMOKE-${std.enc.hex_str(bytes.view_of())}"
+}
+
+priv fn smoke_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, http.Client } {
     let probe = runtime_options(cli_workspace(flags))
     probe.provider = "openai"
     let config = load_config(probe)
@@ -908,12 +913,46 @@ priv fn smoke_cli_command(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env
         std.sys.Stdio.eprintln("live smoke requires CLH_API_KEY or OPENAI_API_KEY")
         return CLI_USAGE
     }
-    std.sys.Stdio.eprintln("live smoke requires a wired HTTP provider")
-    CLI_RUN_ERROR
+    let nonce = smoke_nonce()
+    let prompt = "Return exactly this token and nothing else: ${nonce}"
+    let options = runtime_options(cli_workspace(flags))
+    options.provider = "openai"
+    options.api_key = config.api_key
+    options.base_url = .Some(config.base_url.clone())
+    options.model = .Some(config.model.clone())
+    options.prompt = .Some(prompt.clone())
+    options.approval.yes = true
+    let rt = try { create_runtime(options)? } catch {
+        Error { message, .. } => {
+            std.sys.Stdio.eprintln("smoke FAILED (${message})")
+            return CLI_RUN_ERROR
+        },
+    }
+    let driven = try { rt.run(run_options(prompt))? } catch {
+        Error { code, message, .. } => {
+            std.sys.Stdio.eprintln("smoke FAILED (${code}: ${message})")
+            return CLI_RUN_ERROR
+        },
+    }
+    let got = driven.result.text.trim()
+    let ok = driven.result.ok && got == nonce
+    if flags.json {
+        let record = std.json.object()
+        record.push("type", json_str("smoke"))
+        record.push("ok", json_bool(ok))
+        record.push("nonce", json_str(nonce))
+        record.push("got", json_str(got))
+        try { cli_line(std.json.encode(record.finish()))? } catch { std.sys.IoError { .. } => return CLI_RUN_ERROR }
+    } else if ok {
+        try { cli_line("smoke OK (${nonce})")? } catch { std.sys.IoError { .. } => return CLI_RUN_ERROR }
+    } else {
+        try { cli_line("smoke FAILED (got ${std.json.encode(json_str(got))})")? } catch { std.sys.IoError { .. } => return CLI_RUN_ERROR }
+    }
+    if ok { CLI_OK } else { CLI_RUN_ERROR }
 }
 
 /// Parse argv (without the program name), run one command, and return the process exit code.
-pub fn cli_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+pub fn cli_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, http.Client } {
     let flags = try { parse_cli_args(args)? } catch { CliFail { exit, code, message } => {
         try { cli_emit_fail(CliFail { exit, code, message }, false)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: cannot write output") }
         return exit

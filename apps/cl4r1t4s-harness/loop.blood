@@ -183,7 +183,7 @@ priv fn audit_side_effect(mut rt: Runtime, name: str, args: std.json.Value, resu
     }
 }
 
-priv fn repair_call(mut rt: Runtime, call: CollectedCall, errors: Vec<SchemaError>) -> (std.json.Value, bool, std.json.Value) needs { std.sys.Clock, std.sys.Random } {
+priv fn repair_call(mut rt: Runtime, call: CollectedCall, errors: Vec<SchemaError>) -> (std.json.Value, bool, std.json.Value) needs { std.sys.Clock, std.sys.Random, http.Client } {
     let schema = if rt.tools.get(call.name) is .Some(def) { def.parameters } else { std.json.Value.Null }
     let info = std.json.object()
     info.push("attempt", json_u64(1))
@@ -224,7 +224,7 @@ priv fn repair_call(mut rt: Runtime, call: CollectedCall, errors: Vec<SchemaErro
 }
 
 /// Run one user turn to a stop decision.
-pub fn run_turn(move rt: Runtime, text: str, aborted: bool) -> (Runtime, TurnResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+pub fn run_turn(move rt: Runtime, text: str, aborted: bool) -> (Runtime, TurnResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } fails { Error } {
     let turn = next_turn(rt.session)
     let begin = std.json.object()
     begin.push("turn", json_u64(turn))

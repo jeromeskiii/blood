@@ -162,7 +162,7 @@ pub fn Compaction.should_compact(state: Compaction, config: Config, messages: Ve
 }
 
 /// Drop older turns, keep pins, open tool pairs, and recent turns, then snapshot.
-pub fn Compaction.compact(mut state: Compaction, config: Config, mut session: SessionLog, mut llm: RetryLlm, messages: Vec<Message>, trigger: str, turn: u64, step: u64, at_turn_boundary: bool, now: str) -> CompactResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Compaction.compact(mut state: Compaction, config: Config, mut session: SessionLog, mut llm: RetryLlm, messages: Vec<Message>, trigger: str, turn: u64, step: u64, at_turn_boundary: bool, now: str) -> CompactResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } fails { Error } {
     let recent = if config.recent_turns == 0 { 1 } else { config.recent_turns }
     let segments = split_segments(copy_messages(messages))
     let keep = Set.new<u64>()

@@ -117,7 +117,7 @@ pub struct HttpReply {
     pub body: str
 }
 
-/// Injected HTTP seam. Tests push canned replies; live TLS stays out of this slice.
+/// Injected HTTP seam. Tests push canned replies; live adapters set `live` and POST through `http.Client`.
 pub struct ScriptedHttp {
     pub replies: Vec<HttpReply>
     pub calls: Vec<HttpCall>
@@ -465,7 +465,7 @@ pub fn LlmInner.kind(inner: LlmInner) -> str {
     }
 }
 
-pub fn LlmInner.stream(mut inner: LlmInner, request: LlmRequest) -> LlmOutcome {
+pub fn LlmInner.stream(mut inner: LlmInner, request: LlmRequest) -> LlmOutcome needs { http.Client } {
     match move inner {
         .Mock(payload) => {
             let llm = payload
@@ -494,7 +494,7 @@ pub fn LlmInner.stream(mut inner: LlmInner, request: LlmRequest) -> LlmOutcome {
     }
 }
 
-pub fn LlmInner.summarize(mut inner: LlmInner, request: LlmRequest) -> str fails { LlmError } {
+pub fn LlmInner.summarize(mut inner: LlmInner, request: LlmRequest) -> str needs { http.Client } fails { LlmError } {
     match move inner {
         .Mock(payload) => {
             let llm = payload
@@ -543,7 +543,7 @@ pub fn LlmInner.summarize(mut inner: LlmInner, request: LlmRequest) -> str fails
     }
 }
 
-pub fn LlmInner.repair_tool_args(mut inner: LlmInner, request: LlmRequest, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str fails { LlmError } {
+pub fn LlmInner.repair_tool_args(mut inner: LlmInner, request: LlmRequest, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str needs { http.Client } fails { LlmError } {
     match move inner {
         .Mock(payload) => {
             let llm = payload

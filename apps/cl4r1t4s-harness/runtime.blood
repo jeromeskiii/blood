@@ -107,7 +107,7 @@ priv fn record_exchange(mut rt: Runtime, exchange: std.json.Value) {
 }
 
 /// Stream through retry, then record the redacted exchange when capturing a fixture.
-pub fn stream_recorded(mut rt: Runtime, request: LlmRequest) -> LlmOutcome needs { std.sys.Clock, std.sys.Random } {
+pub fn stream_recorded(mut rt: Runtime, request: LlmRequest) -> LlmOutcome needs { std.sys.Clock, std.sys.Random, http.Client } {
     let outcome = rt.llm.stream(request)
     if outcome.error is .None {
         let events_json: Vec<std.json.Value> = Vec.new()
@@ -146,13 +146,21 @@ priv fn open_inner(options: RuntimeOptions, config: Config, tools_hash: str) -> 
     }
     if config.provider == "openai" {
         let key = config.api_key ?? ""
-        let llm = OpenAiLlm.new(key, config.model, ScriptedHttp.new(copy_replies(options.http_replies)))
+        let llm = if options.http_replies.len() == 0 {
+            OpenAiLlm.live(key, config.model)
+        } else {
+            OpenAiLlm.new(key, config.model, ScriptedHttp.new(copy_replies(options.http_replies)))
+        }
         llm.base_url = config.base_url.clone()
         return .OpenAi(llm)
     }
     if config.provider == "anthropic" {
         let key = config.api_key ?? ""
-        let llm = AnthropicLlm.new(key, config.model, ScriptedHttp.new(copy_replies(options.http_replies)))
+        let llm = if options.http_replies.len() == 0 {
+            AnthropicLlm.live(key, config.model)
+        } else {
+            AnthropicLlm.new(key, config.model, ScriptedHttp.new(copy_replies(options.http_replies)))
+        }
         llm.base_url = config.base_url.clone()
         return .Anthropic(llm)
     }
@@ -284,7 +292,7 @@ pub struct FinishedTurn {
 }
 
 /// Run one turn, optionally write a recorded fixture, and seal unless asked not to.
-pub fn Runtime.run(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+pub fn Runtime.run(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } fails { Error } {
     let turned = run_turn(move rt, options.text, options.aborted)?
     rt = turned.0
     let result = turned.1

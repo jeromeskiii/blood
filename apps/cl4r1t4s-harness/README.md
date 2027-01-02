@@ -8,9 +8,10 @@ Native Blood port of the **CL4R1T4S** harness domain layer (`cl-corpus` from [cl
 - **Done:** confined `Workspace` FS seam and `cl_*` tools (`cl_vendors`, `cl_list`, `cl_show`, `cl_search`, `cl_analyze`, `cl_tool_defs_*`, `cl_compare`, `cl_similarity`, `cl_secrets`, `cl_manifest`, `cl_gate`, `cl_export`) with mini-corpus and truncation tests in `tools_tests.blood`.
 - **Done:** session JSONL (`SessionLog` create/open/append/seal), versioned `derive_messages` / `validate_replay`, crash-safe `repair_tool_pairing`, and retention/scrub with fingerprint rehash (`session_tests.blood`).
 - **Done:** tool registry (schema validation, frozen sorted definitions), builtin `fs_*` / `process_exec` / `cl_*` tools including a single `cl_tool_defs`, confined glob/edit/grep, local process allowlist, and permission policy (`registry_tests.blood`).
-- **Done:** LLM seam — typed errors and classification, jittered retry, JSONL fixture load/replay/record, scripted mock adapter, and OpenAI/Anthropic adapters over injected HTTP replies (`llm_tests.blood`). Live TLS is not wired in this slice.
+- **Done:** LLM seam — typed errors and classification, jittered retry, JSONL fixture load/replay/record, scripted mock adapter, and OpenAI/Anthropic adapters over injected HTTP replies or live `http.Client` POSTs (`llm_tests.blood`).
 - **Done:** turn loop and runtime — config/secrets redaction, compaction, hooks (permission gate, spill, verify), `run_turn`, and `create_runtime` including resume repair and week1 fixture replay (`loop_tests.blood`). Docker sandbox and RTK rewrite are later.
-- **Done:** CLI — `run`, `chat`, `replay`, `validate`, `scrub`, `tools`, and `smoke`, with `--json` NDJSON, approval flags, and exit codes (`cli_tests.blood`). Live TLS HTTP, Docker, and RTK are later. Smoke without a key exits 2; with a key it stops because live HTTP is not wired.
+- **Done:** CLI — `run`, `chat`, `replay`, `validate`, `scrub`, `tools`, and `smoke`, with `--json` NDJSON, approval flags, and exit codes (`cli_tests.blood`). Docker and RTK are later.
+- **Done:** live HTTPS — OpenAI and Anthropic POST through `pkg/http` when no scripted replies are injected. `clh smoke` calls the live OpenAI provider and checks the returned nonce. Blood TLS is unaudited and not for production. Host tests stay offline with `http.Client.Stub`.
 
 ## Commands
 
@@ -19,4 +20,6 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood test apps/cl4r1t4s-harness/
 blood run clh.main -- --help
 blood run clh.main -- replay --fixture apps/cl4r1t4s-harness/fixtures/week1-hello.jsonl --workspace /tmp/clh-week1 --session /tmp/clh-week1/session.jsonl --yes
+# Live smoke needs CLH_API_KEY or OPENAI_API_KEY. TLS is unaudited.
+# blood run clh.main -- smoke
 ```

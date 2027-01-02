@@ -192,7 +192,7 @@ pub fn RecordingLlm.wrap(move inner: LlmInner, move header: std.json.Value) -> R
     RecordingLlm { inner, header, exchanges: Vec.new() }
 }
 
-pub fn RecordingLlm.stream(mut rec: RecordingLlm, request: LlmRequest) -> LlmOutcome {
+pub fn RecordingLlm.stream(mut rec: RecordingLlm, request: LlmRequest) -> LlmOutcome needs { http.Client } {
     let outcome = rec.inner.stream(request)
     if outcome.error is .Some(_) { return outcome }
     let events_json: Vec<std.json.Value> = Vec.new()
@@ -206,7 +206,7 @@ pub fn RecordingLlm.stream(mut rec: RecordingLlm, request: LlmRequest) -> LlmOut
     outcome
 }
 
-pub fn RecordingLlm.summarize(mut rec: RecordingLlm, request: LlmRequest) -> str fails { LlmError } {
+pub fn RecordingLlm.summarize(mut rec: RecordingLlm, request: LlmRequest) -> str needs { http.Client } fails { LlmError } {
     let summary = rec.inner.summarize(request)?
     let ex = std.json.object()
     ex.push("kind", json_str("summarize"))
@@ -216,7 +216,7 @@ pub fn RecordingLlm.summarize(mut rec: RecordingLlm, request: LlmRequest) -> str
     summary
 }
 
-pub fn RecordingLlm.repair_tool_args(mut rec: RecordingLlm, request: LlmRequest, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str fails { LlmError } {
+pub fn RecordingLlm.repair_tool_args(mut rec: RecordingLlm, request: LlmRequest, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str needs { http.Client } fails { LlmError } {
     let args_raw = rec.inner.repair_tool_args(request, tool_name, schema, raw_args, errors)?
     let ex = std.json.object()
     ex.push("kind", json_str("repair"))

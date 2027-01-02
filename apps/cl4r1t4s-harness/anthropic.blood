@@ -8,6 +8,7 @@ pub struct AnthropicLlm {
     pub extra_headers: Vec<HttpHeader>
     pub max_tokens: u64 = 16384
     pub api_version: str = "2026-10-21"
+    pub live: bool = false
 }
 
 pub struct AnthropicPrompt {
@@ -24,7 +25,15 @@ pub fn AnthropicLlm.new(api_key: str, model: str, move http: ScriptedHttp) -> An
         extra_headers: Vec.new(),
         max_tokens: 16384,
         api_version: ANTHROPIC_VERSION,
+        live: false,
     }
+}
+
+/// Live Anthropic adapter. POSTs go through the provided `http.Client`.
+pub fn AnthropicLlm.live(api_key: str, model: str) -> AnthropicLlm {
+    let llm = AnthropicLlm.new(api_key, model, ScriptedHttp.new(Vec.new()))
+    llm.live = true
+    llm
 }
 
 priv fn trim_base(url: str) -> str {
@@ -604,11 +613,11 @@ priv fn parse_anthropic_sse(body: str) -> LlmOutcome {
     LlmOutcome { events, error: .None }
 }
 
-pub fn AnthropicLlm.stream(mut llm: AnthropicLlm, request: LlmRequest) -> LlmOutcome {
+pub fn AnthropicLlm.stream(mut llm: AnthropicLlm, request: LlmRequest) -> LlmOutcome needs { http.Client } {
     if request.aborted {
         return LlmOutcome { events: Vec.new(), error: .Some(llm_error(LLM_ABORTED, "request aborted")) }
     }
-    let reply = try { llm.http.post(messages_url(llm.base_url), move anthropic_headers(llm), std.json.encode(anthropic_body(llm, request, true)))? } catch {
+    let reply = try { llm_http_post(mut llm.http, llm.live, messages_url(llm.base_url), move anthropic_headers(llm), std.json.encode(anthropic_body(llm, request, true)))? } catch {
         LlmError { code, message, status, retry_after_ms } => {
             return LlmOutcome { events: Vec.new(), error: .Some(LlmError { code, message, status, retry_after_ms }) }
         },
@@ -636,7 +645,7 @@ priv fn text_from_content(content: std.json.Value) -> str {
     }
 }
 
-priv fn anthropic_complete(mut llm: AnthropicLlm, move messages: Vec<Message>) -> str fails { LlmError } {
+priv fn anthropic_complete(mut llm: AnthropicLlm, move messages: Vec<Message>) -> str needs { http.Client } fails { LlmError } {
     let request = LlmRequest {
         messages,
         tools: Vec.new(),
@@ -647,13 +656,13 @@ priv fn anthropic_complete(mut llm: AnthropicLlm, move messages: Vec<Message>) -
         max_tokens: .None,
         aborted: false,
     }
-    let reply = llm.http.post(messages_url(llm.base_url), move anthropic_headers(llm), std.json.encode(anthropic_body(llm, request, false)))?
+    let reply = llm_http_post(mut llm.http, llm.live, messages_url(llm.base_url), move anthropic_headers(llm), std.json.encode(anthropic_body(llm, request, false)))?
     if reply.status < 200 || reply.status >= 300 { fail anthropic_map_status(reply.status, reply.body) }
     let json = try { std.json.decode<std.json.Value>(reply.body)? } catch { std.json.Bad { .. } => fail llm_error(LLM_INVALID_REQUEST, "anthropic completion is not JSON") }
     text_from_content(json_field(json, "content") ?? .Null)
 }
 
-pub fn AnthropicLlm.summarize(mut llm: AnthropicLlm, request: LlmRequest) -> str fails { LlmError } {
+pub fn AnthropicLlm.summarize(mut llm: AnthropicLlm, request: LlmRequest) -> str needs { http.Client } fails { LlmError } {
     let prompt = "Summarize the following conversation for a coding agent. Keep concrete file paths, decisions, tool outcomes and unresolved tasks. Be concise.\n\n${std.json.encode(messages_json(request.messages))}"
     let messages: Vec<Message> = Vec.new()
     messages.push(plain_message("system", "You summarize agent session histories into a compact running summary."))
@@ -661,7 +670,7 @@ pub fn AnthropicLlm.summarize(mut llm: AnthropicLlm, request: LlmRequest) -> str
     anthropic_complete(mut llm, move messages)?
 }
 
-pub fn AnthropicLlm.repair_tool_args(mut llm: AnthropicLlm, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str fails { LlmError } {
+pub fn AnthropicLlm.repair_tool_args(mut llm: AnthropicLlm, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str needs { http.Client } fails { LlmError } {
     let prompt = "Repair the JSON arguments for tool \"${tool_name}\". Schema: ${std.json.encode(schema)}.\nInvalid arguments: ${raw_args}\nValidation errors: ${std.json.encode(errors)}\nReturn only valid JSON."
     let messages: Vec<Message> = Vec.new()
     messages.push(plain_message("system", "You fix tool call arguments. Output only JSON, no prose."))

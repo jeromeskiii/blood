@@ -102,7 +102,7 @@ priv fn ensure_system(mut rt: Runtime) -> () needs { std.sys.Fs } fails { Error 
 }
 
 /// Assemble the outgoing payload: compaction, continuation delta, cache series, request log.
-pub fn before_step(mut rt: Runtime, turn: u64, step: u64, at_turn_boundary: bool, force_compaction: bool) -> PreparedStep needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn before_step(mut rt: Runtime, turn: u64, step: u64, at_turn_boundary: bool, force_compaction: bool) -> PreparedStep needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } fails { Error } {
     ensure_system(mut rt)?
     if at_turn_boundary {
         rt.hooks.mutated_since_verify = false

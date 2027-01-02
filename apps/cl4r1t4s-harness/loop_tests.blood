@@ -108,7 +108,7 @@ priv fn loop_event_data(event: std.json.Value) -> std.json.Value {
     json_field(event, "data") ?? .Null
 }
 
-priv fn drive(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+priv fn drive(move rt: Runtime, options: RunOptions) -> FinishedTurn needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } fails { Error } {
     rt.run(options)?
 }
 
@@ -120,7 +120,7 @@ priv fn derived_has(messages: Vec<Message>, needle: str) -> bool {
 }
 
 test "loop: week 2 write then glob stays inside the workspace and validates" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-w2")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -145,7 +145,7 @@ test "loop: week 2 write then glob stays inside the workspace and validates" {
 }
 
 test "E1: fatal auth failure stops the loop and records why" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-auth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script: Vec<MockItem> = Vec.new()
@@ -165,7 +165,7 @@ test "E1: fatal auth failure stops the loop and records why" {
 }
 
 test "E1/P2: context overflow compacts once, then a second overflow stops" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-ov")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script: Vec<MockItem> = Vec.new()
@@ -227,7 +227,7 @@ test "E1/P2: context overflow compacts once, then a second overflow stops" {
 }
 
 test "E1: schema validation failure gets exactly one repair round-trip" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-repair")?
         defer std.r#test.TempDir.close_quiet(move dir)
         loop_put_file("${dir.path()}/reply.txt", "pong")?
@@ -266,7 +266,7 @@ test "E1: schema validation failure gets exactly one repair round-trip" {
 }
 
 test "K1: cache series freezes the system prefix and logs cache hit rate" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-cache")?
         defer std.r#test.TempDir.close_quiet(move dir)
         loop_put_file("${dir.path()}/a.txt", "hello")?
@@ -303,7 +303,7 @@ test "K1: cache series freezes the system prefix and logs cache hit rate" {
 }
 
 test "K3: recording scrubs secrets at capture" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-rec")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let secret = "sk-recordedsecret12345"
@@ -328,7 +328,7 @@ test "K3: recording scrubs secrets at capture" {
 }
 
 test "loop: maxSteps caps a run that keeps calling tools" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-steps")?
         defer std.r#test.TempDir.close_quiet(move dir)
         loop_put_file("${dir.path()}/a.txt", "alpha")?
@@ -351,7 +351,7 @@ test "loop: maxSteps caps a run that keeps calling tools" {
 }
 
 test "Week 3 P2: compaction keeps recent turns and pinned files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-compact")?
         defer std.r#test.TempDir.close_quiet(move dir)
         loop_put_file("${dir.path()}/pin.txt", "PINNED CONTENT")?
@@ -395,7 +395,7 @@ test "Week 3 P2: compaction keeps recent turns and pinned files" {
 }
 
 test "compaction keeps a pending tool_use pair" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-pending")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let log = SessionLog.create(SessionCreate {
@@ -435,7 +435,7 @@ test "compaction keeps a pending tool_use pair" {
 }
 
 test "D3 beforeStop: failed verification continues, then a pass stops" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-verify")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script: Vec<MockItem> = Vec.new()
@@ -466,7 +466,7 @@ test "D3 beforeStop: failed verification continues, then a pass stops" {
 }
 
 test "loop: exhausted verify budget fails the turn" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-budget")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script: Vec<MockItem> = Vec.new()
@@ -491,7 +491,7 @@ test "loop: exhausted verify budget fails the turn" {
 }
 
 test "FS tools: grep and read auto-approve, edit gates write" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-fs")?
         defer std.r#test.TempDir.close_quiet(move dir)
         loop_put_file("${dir.path()}/app.js", "line1\nconst target = \"old\";\nline3\n")?
@@ -513,7 +513,7 @@ test "FS tools: grep and read auto-approve, edit gates write" {
 }
 
 test "replay: week1 fixture writes hello.txt and validates" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-replay")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let options = runtime_options(dir.path())
@@ -542,7 +542,7 @@ priv fn runtime_sse(parts: Vec<str>) -> str {
 }
 
 test "D2: Anthropic runtime turn preserves providerContent and validates replay" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-anth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         loop_put_file("${dir.path()}/a.txt", "hello-anthropic")?
@@ -601,7 +601,7 @@ test "D2: Anthropic runtime turn preserves providerContent and validates replay"
 }
 
 test "resume synthesizes an aborted result for a dangling tool call" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-loop-resume")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/s.jsonl"
@@ -634,5 +634,30 @@ test "resume synthesizes an aborted result for a dangling tool call" {
         assert json_field_bool(loop_event_data(results[0]), "synthesized") == .Some(true)
         assert json_field_bool(loop_event_data(results[0]), "aborted") == .Some(true)
         assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "live OpenAI runtime turn uses the HTTP client stub" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let body = ""
+        body.push("data: {\"choices\":[{\"delta\":{\"content\":\"live-ok\"},\"finish_reason\":\"stop\"}]}\n")
+        body.push("data: [DONE]\n")
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, body)
+        let options = runtime_options(dir.path())
+        options.provider = "openai"
+        options.api_key = .Some("sk-live")
+        options.model = .Some("gpt-4o-mini")
+        options.session_path = .Some("${dir.path()}/s.jsonl")
+        options.session_id = .Some("live")
+        options.now = .Some(LOOP_NOW)
+        options.approval = allow_tool()
+        let rt = create_runtime(options)?
+        assert rt.inner_kind() == "openai"
+        let driven = drive(move rt, run_options("say live-ok"))?
+        assert driven.result.ok
+        assert driven.result.text == "live-ok"
+        assert driven.runtime.http_calls().len() == 0
     }
 }

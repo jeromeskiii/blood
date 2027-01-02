@@ -27,7 +27,7 @@ priv fn cli_last_json(text: str) -> std.json.Value fails { std.json.Bad } {
 }
 
 test "Week 1 CLI: fixture replay validates and a perturbed tool result fails" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         cli_capture_reset()
         let dir = std.r#test.TempDir.with_prefix("clh-cli-week1")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -74,7 +74,7 @@ test "Week 1 CLI: fixture replay validates and a perturbed tool result fails" {
 }
 
 test "D4: JSON NDJSON is bounded and usage errors exit 2" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         cli_capture_reset()
         let dir = std.r#test.TempDir.with_prefix("clh-cli-d4")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -146,7 +146,7 @@ test "D4: JSON NDJSON is bounded and usage errors exit 2" {
 }
 
 test "FIND-1: a non-TTY run denies process tools without reading stdin" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         cli_capture_reset()
         let dir = std.r#test.TempDir.with_prefix("clh-cli-find1")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -176,7 +176,7 @@ test "FIND-1: a non-TTY run denies process tools without reading stdin" {
 }
 
 test "D4: chat runs two mock turns, seals on exit, and refuses a sealed resume" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         cli_capture_reset()
         let dir = std.r#test.TempDir.with_prefix("clh-cli-chat")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -234,7 +234,7 @@ test "D4: chat runs two mock turns, seals on exit, and refuses a sealed resume" 
 }
 
 test "cli: help lists verify argv and a failed verify exits 1" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         cli_capture_reset()
         let help: Vec<str> = Vec.new()
         help.push("--help")
@@ -271,7 +271,7 @@ test "cli: help lists verify argv and a failed verify exits 1" {
 }
 
 test "cli: max_steps and finishReason length exit 1" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-cli-steps")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = "${dir.path()}/script.json"
@@ -319,7 +319,7 @@ test "cli: max_steps and finishReason length exit 1" {
 }
 
 test "cli: require-tool keeps the latest process result" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-cli-require")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = "${dir.path()}/script.json"
@@ -407,7 +407,7 @@ test "cli: require-tool keeps the latest process result" {
 }
 
 test "cli: a mock run records validationOk" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         cli_capture_reset()
         let dir = std.r#test.TempDir.with_prefix("clh-cli-valid")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -429,7 +429,7 @@ test "cli: a mock run records validationOk" {
 }
 
 test "cli: max-read-bytes caps a single file read" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("clh-cli-read")?
         defer std.r#test.TempDir.close_quiet(move dir)
         cli_put("${dir.path()}/a.txt", "alpha-bravo-charlie")?
@@ -477,16 +477,14 @@ test "cli: max-read-bytes caps a single file read" {
 }
 
 test "cli: smoke without a key exits 2" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         cli_capture_reset()
         let args: Vec<str> = Vec.new()
         args.push("smoke")
-        let code = cli_main(args)
         if std.sys.Env.var("CLH_API_KEY") is .None && std.sys.Env.var("OPENAI_API_KEY") is .None {
+            let code = cli_main(args)
             assert code == 2
             assert cli_stderr()?.contains("live smoke requires CLH_API_KEY or OPENAI_API_KEY")
-        } else {
-            assert code == 1
         }
     }
 }

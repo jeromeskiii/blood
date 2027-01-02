@@ -6,6 +6,7 @@ pub struct OpenAiLlm {
     pub model: str
     pub http: ScriptedHttp
     pub extra_headers: Vec<HttpHeader>
+    pub live: bool = false
 }
 
 pub fn OpenAiLlm.new(api_key: str, model: str, move http: ScriptedHttp) -> OpenAiLlm {
@@ -15,7 +16,15 @@ pub fn OpenAiLlm.new(api_key: str, model: str, move http: ScriptedHttp) -> OpenA
         model: model.clone(),
         http,
         extra_headers: Vec.new(),
+        live: false,
     }
+}
+
+/// Live OpenAI adapter. POSTs go through the provided `http.Client`.
+pub fn OpenAiLlm.live(api_key: str, model: str) -> OpenAiLlm {
+    let llm = OpenAiLlm.new(api_key, model, ScriptedHttp.new(Vec.new()))
+    llm.live = true
+    llm
 }
 
 priv fn trim_slash(url: str) -> str {
@@ -178,7 +187,7 @@ priv fn parse_openai_sse(body: str) -> LlmOutcome {
     LlmOutcome { events, error: .None }
 }
 
-pub fn OpenAiLlm.stream(mut llm: OpenAiLlm, request: LlmRequest) -> LlmOutcome {
+pub fn OpenAiLlm.stream(mut llm: OpenAiLlm, request: LlmRequest) -> LlmOutcome needs { http.Client } {
     if request.aborted {
         return LlmOutcome { events: Vec.new(), error: .Some(llm_error(LLM_ABORTED, "request aborted")) }
     }
@@ -191,7 +200,7 @@ pub fn OpenAiLlm.stream(mut llm: OpenAiLlm, request: LlmRequest) -> LlmOutcome {
     body.push("stream_options", opts.finish())
     if request.tools.len() > 0 { body.push("tools", openai_tools(request.tools)) }
     let url = "${trim_slash(llm.base_url)}/chat/completions"
-    let reply = try { llm.http.post(url, move openai_headers(llm), std.json.encode(body.finish()))? } catch {
+    let reply = try { llm_http_post(mut llm.http, llm.live, url, move openai_headers(llm), std.json.encode(body.finish()))? } catch {
         LlmError { code, message, status, retry_after_ms } => {
             return LlmOutcome { events: Vec.new(), error: .Some(LlmError { code, message, status, retry_after_ms }) }
         },
@@ -202,12 +211,12 @@ pub fn OpenAiLlm.stream(mut llm: OpenAiLlm, request: LlmRequest) -> LlmOutcome {
     parse_openai_sse(reply.body)
 }
 
-priv fn openai_complete(mut llm: OpenAiLlm, messages: std.json.Value) -> str fails { LlmError } {
+priv fn openai_complete(mut llm: OpenAiLlm, messages: std.json.Value) -> str needs { http.Client } fails { LlmError } {
     let body = std.json.object()
     body.push("model", json_str(llm.model))
     body.push("messages", messages)
     let url = "${trim_slash(llm.base_url)}/chat/completions"
-    let reply = llm.http.post(url, move openai_headers(llm), std.json.encode(body.finish()))?
+    let reply = llm_http_post(mut llm.http, llm.live, url, move openai_headers(llm), std.json.encode(body.finish()))?
     if reply.status < 200 || reply.status >= 300 { fail openai_map_status(reply.status, reply.body) }
     let json = try { std.json.decode<std.json.Value>(reply.body)? } catch { std.json.Bad { .. } => fail llm_error(LLM_INVALID_REQUEST, "openai completion is not JSON") }
     let choice = try { std.json.Value.at(json_field(json, "choices") ?? .Null, 0)? } catch { NotFound { .. } => return "" }
@@ -215,7 +224,7 @@ priv fn openai_complete(mut llm: OpenAiLlm, messages: std.json.Value) -> str fai
     json_field_str(message, "content") ?? ""
 }
 
-pub fn OpenAiLlm.summarize(mut llm: OpenAiLlm, request: LlmRequest) -> str fails { LlmError } {
+pub fn OpenAiLlm.summarize(mut llm: OpenAiLlm, request: LlmRequest) -> str needs { http.Client } fails { LlmError } {
     let prompt = "Summarize the following conversation for a coding agent. Keep concrete file paths, decisions, tool outcomes and unresolved tasks. Be concise.\n\n${std.json.encode(messages_json(request.messages))}"
     let messages: Vec<std.json.Value> = Vec.new()
     let sys = std.json.object()
@@ -229,7 +238,7 @@ pub fn OpenAiLlm.summarize(mut llm: OpenAiLlm, request: LlmRequest) -> str fails
     openai_complete(mut llm, json_list(messages))?
 }
 
-pub fn OpenAiLlm.repair_tool_args(mut llm: OpenAiLlm, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str fails { LlmError } {
+pub fn OpenAiLlm.repair_tool_args(mut llm: OpenAiLlm, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str needs { http.Client } fails { LlmError } {
     let prompt = "Repair the JSON arguments for tool \"${tool_name}\". Schema: ${std.json.encode(schema)}.\nInvalid arguments: ${raw_args}\nValidation errors: ${std.json.encode(errors)}\nReturn only valid JSON."
     let messages: Vec<std.json.Value> = Vec.new()
     let sys = std.json.object()

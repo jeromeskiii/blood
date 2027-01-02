@@ -120,7 +120,7 @@ priv fn repair_finish(err: LlmError) -> LlmEvent {
 }
 
 /// Retry retryable failures before tool use; convert a drop after tool use into a repair finish.
-pub fn RetryLlm.stream(mut retry: RetryLlm, request: LlmRequest) -> LlmOutcome needs { std.sys.Clock, std.sys.Random } {
+pub fn RetryLlm.stream(mut retry: RetryLlm, request: LlmRequest) -> LlmOutcome needs { std.sys.Clock, std.sys.Random, http.Client } {
     let attempt: u64 = 0
     loop {
         attempt += 1
@@ -160,7 +160,7 @@ pub fn RetryLlm.stream(mut retry: RetryLlm, request: LlmRequest) -> LlmOutcome n
     }
 }
 
-priv fn retry_call_summarize(mut retry: RetryLlm, request: LlmRequest) -> str needs { std.sys.Clock, std.sys.Random } fails { LlmError } {
+priv fn retry_call_summarize(mut retry: RetryLlm, request: LlmRequest) -> str needs { std.sys.Clock, std.sys.Random, http.Client } fails { LlmError } {
     let attempt: u64 = 0
     loop {
         attempt += 1
@@ -182,11 +182,11 @@ priv fn retry_call_summarize(mut retry: RetryLlm, request: LlmRequest) -> str ne
     }
 }
 
-pub fn RetryLlm.summarize(mut retry: RetryLlm, request: LlmRequest) -> str needs { std.sys.Clock, std.sys.Random } fails { LlmError } {
+pub fn RetryLlm.summarize(mut retry: RetryLlm, request: LlmRequest) -> str needs { std.sys.Clock, std.sys.Random, http.Client } fails { LlmError } {
     retry_call_summarize(mut retry, request)?
 }
 
-pub fn RetryLlm.repair_tool_args(mut retry: RetryLlm, request: LlmRequest, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str needs { std.sys.Clock, std.sys.Random } fails { LlmError } {
+pub fn RetryLlm.repair_tool_args(mut retry: RetryLlm, request: LlmRequest, tool_name: str, schema: std.json.Value, raw_args: str, errors: std.json.Value) -> str needs { std.sys.Clock, std.sys.Random, http.Client } fails { LlmError } {
     let attempt: u64 = 0
     loop {
         attempt += 1
