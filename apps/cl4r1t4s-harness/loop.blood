@@ -42,6 +42,8 @@ priv fn copy_local(proc: LocalProcess) -> LocalProcess {
         env: copy_seam_env(proc.env),
         timeout_ms: proc.timeout_ms,
         max_buffer_bytes: proc.max_buffer_bytes,
+        rtk_bin: if proc.rtk_bin is .Some(bin) { .Some(bin.clone()) } else { .None },
+        rtk_timeout_ms: proc.rtk_timeout_ms,
     }
 }
 
@@ -200,6 +202,7 @@ priv fn audit_side_effect(mut rt: Runtime, name: str, args: std.json.Value, resu
             if json_field_str(result, "containerName") is .Some(container) { data.push("containerName", json_str(container)) }
         }
         data.push("argv", json_field(result, "argv") ?? .Null)
+        if json_field(result, "requestedArgv") is .Some(requested) { data.push("requestedArgv", requested) }
         data.push("cwd", json_field(result, "cwd") ?? json_str("."))
         data.push("exitCode", json_field(result, "exitCode") ?? .Null)
         data.push("signal", json_field(result, "signal") ?? .Null)

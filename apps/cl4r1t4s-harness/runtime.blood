@@ -232,6 +232,10 @@ pub fn create_runtime(move options: RuntimeOptions) -> Runtime needs { std.sys.F
         let local = LocalProcess.new(config.workspace_root, config.allowlist)?
         local.path_env = config.path_env.clone()
         local.env = .Some(config.child_env.clone())
+        if create_rtk_rewriter(config.rtk, config.rtk_bin, config.path_env, config.rtk_timeout_ms) is .Some(rewriter) {
+            local.rtk_bin = .Some(rewriter.bin_path.clone())
+            local.rtk_timeout_ms = rewriter.timeout_ms
+        }
         ProcessSeam.Local(local)
     }
     let permissions = PermissionPolicy { allowlist: config.allowlist.clone(), path_env: config.path_env.clone() }

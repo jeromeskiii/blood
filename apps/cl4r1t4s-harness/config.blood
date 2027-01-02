@@ -35,6 +35,9 @@ pub struct Config {
     pub sandbox: str
     pub docker_image: str
     pub docker_bin: str
+    pub rtk: str
+    pub rtk_bin: str
+    pub rtk_timeout_ms: u64
     pub max_read_bytes: u64
 }
 
@@ -73,6 +76,9 @@ pub struct RuntimeOptions {
     pub sandbox: Option<str>
     pub docker_image: Option<str>
     pub docker_bin: Option<str>
+    pub rtk: Option<str>
+    pub rtk_bin: Option<str>
+    pub rtk_timeout_ms: Option<u64>
 }
 
 /// Defaults for a mock runtime rooted at `workspace_root`.
@@ -112,11 +118,31 @@ pub fn runtime_options(workspace_root: str) -> RuntimeOptions {
         sandbox: .None,
         docker_image: .None,
         docker_bin: .None,
+        rtk: .None,
+        rtk_bin: .None,
+        rtk_timeout_ms: .None,
     }
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(name) ?? fallback.clone()
+}
+
+priv fn parse_rtk_mode(value: str) -> str {
+    let mode = value.trim()
+    let lower = std.text.ascii_lower_str(mode)
+    if lower == "off" || lower == "0" || lower == "false" || lower == "no" { return "off" }
+    if lower == "on" || lower == "1" || lower == "true" || lower == "yes" { return "on" }
+    "auto"
+}
+
+priv fn parse_rtk_timeout(value: Option<u64>) -> u64 {
+    if value is .Some(ms) {
+        if ms == 0 { return 2000 }
+        if ms > 2147483647u64 { return 2147483647u64 }
+        return ms
+    }
+    2000
 }
 
 priv fn secret_name(key: str) -> bool {
@@ -241,6 +267,9 @@ pub fn load_config(options: RuntimeOptions) -> Config needs { std.sys.Env, std.s
         sandbox: if options.sandbox is .Some(name) { name.clone() } else { env_or("CLH_SANDBOX", "local") },
         docker_image: if options.docker_image is .Some(image) { image.clone() } else { env_or("CLH_DOCKER_IMAGE", "node:24-alpine") },
         docker_bin: if options.docker_bin is .Some(bin) { bin.clone() } else { env_or("CLH_DOCKER_BIN", "docker") },
+        rtk: parse_rtk_mode(if options.rtk is .Some(mode) { mode.clone() } else { env_or("CLH_RTK", "auto") }),
+        rtk_bin: if options.rtk_bin is .Some(bin) { bin.clone() } else { env_or("CLH_RTK_BIN", "rtk") },
+        rtk_timeout_ms: parse_rtk_timeout(options.rtk_timeout_ms),
         max_read_bytes: options.max_read_bytes ?? 2097152,
     }
 }

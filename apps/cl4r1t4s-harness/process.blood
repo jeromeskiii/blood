@@ -15,6 +15,7 @@ pub struct ProcessResult {
     pub sandbox: str = "local"
     pub image: Option<str> = .None
     pub container_name: Option<str> = .None
+    pub requested_argv: Option<Vec<str>> = .None
 }
 
 pub struct LocalProcess {
@@ -24,6 +25,8 @@ pub struct LocalProcess {
     pub env: Option<Vec<str>> = .None
     pub timeout_ms: u64 = 30000u64
     pub max_buffer_bytes: u64 = 1048576u64
+    pub rtk_bin: Option<str> = .None
+    pub rtk_timeout_ms: u64 = 2000u64
 }
 
 /// Local or Docker backend behind the same process seam.
@@ -50,6 +53,7 @@ priv struct SpawnCapture {
     priv image: Option<str>
     priv container_name: Option<str>
     priv spawn_name: str
+    priv requested_argv: Option<Vec<str>>
 }
 
 pub fn LocalProcess.new(root: str, allowlist: Vec<str>) -> LocalProcess needs { std.sys.Fs } fails { Error } {
@@ -177,6 +181,10 @@ priv fn opt_text(value: Option<str>) -> Option<str> {
     if value is .Some(text) { .Some(text.clone()) } else { .None }
 }
 
+priv fn opt_argv(value: Option<Vec<str>>) -> Option<Vec<str>> {
+    if value is .Some(argv) { .Some(copy_argv(argv)) } else { .None }
+}
+
 /// Spawn argv without a shell, apply the timeout, and clip captured output.
 priv fn spawn_capture(job: SpawnCapture) -> ProcessResult needs { std.sys.Fs, std.sys.Process } fails { Error } {
     if job.argv.len() == 0 { fail process_error("PROCESS_INVALID_ARGV", "argv must be a non-empty array of strings") }
@@ -211,6 +219,7 @@ priv fn spawn_capture(job: SpawnCapture) -> ProcessResult needs { std.sys.Fs, st
                 sandbox: job.sandbox.clone(),
                 image: opt_text(job.image),
                 container_name: opt_text(job.container_name),
+                requested_argv: opt_argv(job.requested_argv),
             }
         },
         std.sys.IoError { kind, path } => fail process_error("PROCESS_SPAWN_FAILED", "failed to spawn ${job.spawn_name}: ${kind} ${path}"),
@@ -233,6 +242,7 @@ priv fn spawn_capture(job: SpawnCapture) -> ProcessResult needs { std.sys.Fs, st
         sandbox: job.sandbox.clone(),
         image: opt_text(job.image),
         container_name: opt_text(job.container_name),
+        requested_argv: opt_argv(job.requested_argv),
     }
 }
 
@@ -244,18 +254,28 @@ pub fn LocalProcess.exec(proc: LocalProcess, request: ProcessRequest) -> Process
     }
     let (cwd_abs, cwd_rel) = proc.resolve_cwd(request.cwd)?
     let timeout_ms = request.timeout_ms ?? proc.timeout_ms
+    let exec_argv = copy_argv(request.argv)
+    let requested: Option<Vec<str>> = .None
+    if proc.rtk_bin is .Some(bin) {
+        let rewriter = RtkRewriter { bin_path: bin.clone(), timeout_ms: proc.rtk_timeout_ms, path_env: proc.path_env.clone() }
+        if rewriter.rewrite(copy_argv(request.argv), cwd_abs, copy_env(proc.env)) is .Some(done) {
+            exec_argv = copy_argv(done.argv)
+            requested = .Some(copy_argv(request.argv))
+        }
+    }
     spawn_capture(SpawnCapture {
-        argv: copy_argv(request.argv),
+        argv: copy_argv(exec_argv),
         cwd: cwd_abs,
         env: copy_env(proc.env),
         timeout_ms,
         max_buffer_bytes: proc.max_buffer_bytes,
-        result_argv: copy_argv(request.argv),
+        result_argv: copy_argv(exec_argv),
         result_cwd: cwd_rel,
         sandbox: "local",
         image: .None,
         container_name: .None,
         spawn_name: request.argv[0].clone(),
+        requested_argv: requested,
     })?
 }
 
@@ -287,5 +307,10 @@ pub fn process_result_json(result: ProcessResult) -> std.json.Value {
     obj.push("sandbox", json_str(result.sandbox))
     if result.image is .Some(image) { obj.push("image", json_str(image)) }
     if result.container_name is .Some(name) { obj.push("containerName", json_str(name)) }
+    if result.requested_argv is .Some(requested) {
+        let items: Vec<std.json.Value> = Vec.new()
+        for a in requested { items.push(json_str(a)) }
+        obj.push("requestedArgv", json_list(items))
+    }
     obj.finish()
 }

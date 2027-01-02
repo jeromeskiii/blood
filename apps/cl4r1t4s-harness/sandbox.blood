@@ -112,6 +112,7 @@ pub fn DockerProcess.exec(proc: DockerProcess, request: ProcessRequest) -> Proce
         image: .Some(proc.image.clone()),
         container_name: .Some(name.clone()),
         spawn_name: proc.docker_bin.clone(),
+        requested_argv: .None,
     })?
     if result.timed_out || result.aborted {
         kill_container(proc.docker_bin, name, copy_env(proc.env))

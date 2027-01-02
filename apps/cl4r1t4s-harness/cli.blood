@@ -46,6 +46,9 @@ priv struct CliFlags {
     priv max_steps: Option<u64>
     priv max_continuations: Option<u64>
     priv max_read_bytes: Option<u64>
+    priv rtk: Option<str>
+    priv rtk_bin: Option<str>
+    priv rtk_timeout_ms: Option<u64>
 }
 
 priv struct CliFail {
@@ -105,6 +108,9 @@ priv fn cli_flags() -> CliFlags {
         max_steps: .None,
         max_continuations: .None,
         max_read_bytes: .None,
+        rtk: .None,
+        rtk_bin: .None,
+        rtk_timeout_ms: .None,
     }
 }
 
@@ -163,6 +169,9 @@ priv fn cli_set_value(mut flags: CliFlags, name: str, value: str) -> () fails { 
     if name == "max-steps" { flags.max_steps = .Some(cli_number(value)?); return }
     if name == "max-continuations" { flags.max_continuations = .Some(cli_number(value)?); return }
     if name == "max-read-bytes" { flags.max_read_bytes = .Some(cli_number(value)?); return }
+    if name == "rtk" { flags.rtk = .Some(value.clone()); return }
+    if name == "rtk-bin" { flags.rtk_bin = .Some(value.clone()); return }
+    if name == "rtk-timeout-ms" { flags.rtk_timeout_ms = .Some(cli_number(value)?); return }
     if name == "pin" { flags.pins.push(value.clone()); return }
     if name == "require-tool" { flags.require_tools.push(value.clone()); return }
     fail cli_usage("unknown flag: --${name}")
@@ -248,6 +257,9 @@ priv fn cli_help_text() -> str {
     lines.push("  --auto-exec              Auto-approve allowlisted process calls only")
     lines.push("  --sandbox local|docker   Process seam backend (default local)")
     lines.push("  --exec-allowlist a,b,c   Per-call process allowlist")
+    lines.push("  --rtk auto|on|off        Route local process commands through RTK (default auto)")
+    lines.push("  --rtk-bin <path>         RTK binary name or path (default rtk; or CLH_RTK_BIN)")
+    lines.push("  --rtk-timeout-ms <n>     Timeout for one rtk rewrite probe (default 2000)")
     lines.push("  --pin <path>             Pin a file into context (repeatable)")
     lines.push("  --pinned                 Exempt this session's bodies from retention (90d cap)")
     lines.push("  --context-window <n>     Model effective context window (tokens)")
@@ -486,6 +498,9 @@ priv fn cli_runtime_options(flags: CliFlags, provider: str, prompt: str, yes: bo
     options.max_attempts = flags.max_attempts
     options.base_delay_ms = flags.base_delay_ms
     options.sandbox = if flags.sandbox is .Some(name) { .Some(name.clone()) } else { .None }
+    options.rtk = if flags.rtk is .Some(mode) { .Some(mode.clone()) } else { .None }
+    options.rtk_bin = if flags.rtk_bin is .Some(bin) { .Some(bin.clone()) } else { .None }
+    options.rtk_timeout_ms = flags.rtk_timeout_ms
     if flags.exec_allowlist is .Some(raw) { options.exec_allowlist = .Some(cli_split_csv(raw)) }
     if flags.verify_argv is .Some(raw) { options.verify_argv = .Some(cli_parse_argv(raw)?) }
     if flags.script is .Some(path) { options.script = load_mock_script(path)? }

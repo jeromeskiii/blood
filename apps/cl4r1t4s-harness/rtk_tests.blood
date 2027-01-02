@@ -1,0 +1,321 @@
+namespace clh
+
+priv fn rtk_put(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, content)?
+}
+
+priv fn rtk_chmod(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
+priv fn rtk_path_env() -> str needs { std.sys.Env } {
+    std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+}
+
+priv fn write_fake_rtk(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let bin = "${dir}/fake-rtk.sh"
+    rtk_put(bin, "#!/bin/sh\nif [ \"$1\" = \"rewrite\" ]; then\n  shift\n  [ \"$1\" = \"--\" ] && shift\n  cmd=\"$*\"\n  case \"$$cmd\" in\n    \"git status\") printf 'rtk git status'; exit 0 ;;\n    \"git diff\") printf 'rtk git diff'; exit 3 ;;\n    \"ls -la\") printf 'rtk ls -la'; exit 0 ;;\n    *) exit 1 ;;\n  esac\nfi\nprintf 'filtered:%s' \"$*\"\n")?
+    rtk_chmod(bin)?
+    std.sys.Fs.resolve(bin)?
+}
+
+priv fn argv_eq(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i] != right[i] { return false }
+    }
+    true
+}
+
+priv fn split_eq(command: str, expect: Vec<str>) -> bool {
+    if shell_split(command) is .Some(got) { return argv_eq(got, expect) }
+    false
+}
+
+test "RTK: shell join and split round-trip argv with spaces, quotes, and metacharacters" {
+    let argv: Vec<str> = Vec.new()
+    argv.push("git")
+    argv.push("commit")
+    argv.push("-m")
+    argv.push("fix && update: it's $$(x)")
+    argv.push("a b")
+    argv.push("")
+    argv.push("plain")
+    argv.push("/tmp/x")
+    let command = shell_join(argv)
+    assert command == "git commit -m 'fix && update: it'\\''s $$(x)' 'a b' '' plain /tmp/x"
+    assert split_eq(command, argv)
+    let status: Vec<str> = Vec.new()
+    status.push("git")
+    status.push("status")
+    assert split_eq("git status", status)
+    let wrapped: Vec<str> = Vec.new()
+    wrapped.push("rtk")
+    wrapped.push("git")
+    wrapped.push("status")
+    assert split_eq("rtk git status", wrapped)
+    assert shell_split("git status && ls") is .None
+    assert shell_split("git status | cat") is .None
+    assert shell_split("git 'unbalanced") is .None
+}
+
+test "RTK: rewriter uses rewrite exit codes and fails open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-rtk-rew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = write_fake_rtk(dir.path())?
+        let path_env = rtk_path_env()
+        let rewriter = create_rtk_rewriter("on", fake, path_env, 1000) ?? fail process_error("PROCESS_SPAWN_FAILED", "fake rtk missing")
+        assert rewriter.bin_path == fake
+        let allow = rewriter.rewrite(["git", "status"], dir.path(), .None) ?? fail process_error("PROCESS_SPAWN_FAILED", "git status should rewrite")
+        assert allow.argv.len() == 3
+        assert allow.argv[0] == fake
+        assert allow.argv[1] == "git"
+        assert allow.argv[2] == "status"
+        assert allow.command == "rtk git status"
+        assert allow.original == "git status"
+        let ask = rewriter.rewrite(["git", "diff"], dir.path(), .None) ?? fail process_error("PROCESS_SPAWN_FAILED", "git diff should rewrite")
+        assert ask.argv[0] == fake
+        assert rewriter.rewrite(["node", "-e", "1"], dir.path(), .None) is .None
+        assert rewriter.rewrite([fake.clone(), "git", "status"], dir.path(), .None) is .None
+        assert create_rtk_rewriter("off", fake, path_env, 1000) is .None
+        assert create_rtk_rewriter("auto", "definitely-not-rtk-xyz", path_env, 1000) is .None
+    }
+}
+
+test "RTK: LocalProcess rewrites after the allowlist check and records the requested argv" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-rtk-proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = write_fake_rtk(dir.path())?
+        let path_env = rtk_path_env()
+        let proc = LocalProcess.new(dir.path(), ["git", "node"])?
+        proc.path_env = path_env.clone()
+        proc.env = .Some(["PATH=${path_env}", "HOME=${dir.path()}"])
+        proc.rtk_bin = .Some(fake.clone())
+        proc.rtk_timeout_ms = 1000
+        let out = proc.exec(ProcessRequest { argv: ["git", "status"] })?
+        assert out.exit_code == .Some(0u64)
+        assert out.stdout == "filtered:git status"
+        assert out.argv.len() == 3
+        assert out.argv[0] == fake
+        assert out.requested_argv is .Some(requested) && requested.len() == 2 && requested[0] == "git" && requested[1] == "status"
+        let raw = proc.exec(ProcessRequest { argv: ["node", "-e", "process.stdout.write(\"raw\")"] })?
+        assert raw.stdout == "raw"
+        assert raw.argv[0] == "node"
+        assert raw.requested_argv is .None
+        let denied = try { let _ = proc.exec(ProcessRequest { argv: ["curl", "http://x"] })?; false } catch { Error { code, .. } => code == "PROCESS_NOT_ALLOWED" }
+        assert denied
+    }
+}
+
+test "RTK: runtime permission check sees the requested command" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let ws = std.r#test.TempDir.with_prefix("clh-rtk-ws")?
+        defer std.r#test.TempDir.close_quiet(move ws)
+        let bin_dir = std.r#test.TempDir.with_prefix("clh-rtk-bin")?
+        defer std.r#test.TempDir.close_quiet(move bin_dir)
+        let fake = write_fake_rtk(bin_dir.path())?
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("c1", "process_exec", "{\"argv\":[\"git\",\"status\"]}"))
+        script.push(stream_text("done"))
+        let options = runtime_options(ws.path())
+        options.script = script
+        options.session_path = .Some("${ws.path()}/s.jsonl")
+        options.session_id = .Some("rtk")
+        options.now = .Some("2026-12-18T00:00:00.000Z")
+        let choices: Vec<PromptChoice> = Vec.new()
+        choices.push(.AllowTool)
+        options.approval = PromptScript.new(choices)
+        options.rtk = .Some("on")
+        options.rtk_bin = .Some(fake.clone())
+        options.rtk_timeout_ms = .Some(1000)
+        let rt = create_runtime(options)?
+        let done = rt.run(run_options("run git status"))?
+        rt = done.runtime
+        assert done.result.ok
+        assert (json_field_str(json_field(rt.session.find("tool/result")[0], "data") ?? .Null, "content") ?? "").contains("filtered:git status")
+        let decision = json_field(rt.session.find("permission/decision")[0], "data") ?? .Null
+        if json_field(decision, "argv") is .Some(argv) {
+            match argv {
+                .List { items } => assert (items.get(0).as_str() ?? "") == "git",
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => assert false,
+            }
+        } else {
+            assert false
+        }
+        let exec_evt = json_field(rt.session.find("process/exec")[0], "data") ?? .Null
+        if json_field(exec_evt, "argv") is .Some(argv) {
+            match argv {
+                .List { items } => {
+                    assert items.len() == 3
+                    assert (items.get(0).as_str() ?? "") == fake
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => assert false,
+            }
+        } else {
+            assert false
+        }
+        if json_field(exec_evt, "requestedArgv") is .Some(requested) {
+            match requested {
+                .List { items } => assert (items.get(0).as_str() ?? "") == "git",
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => assert false,
+            }
+        } else {
+            assert false
+        }
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "RTK: config parses mode, binary, and timeout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-rtk-cfg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = load_config(runtime_options(dir.path()))
+        if std.sys.Env.var("CLH_RTK") is .None { assert base.rtk == "auto" }
+        if std.sys.Env.var("CLH_RTK_BIN") is .None { assert base.rtk_bin == "rtk" }
+        let off = runtime_options(dir.path())
+        off.rtk = .Some("off")
+        assert load_config(off).rtk == "off"
+        let on = runtime_options(dir.path())
+        on.rtk = .Some("1")
+        assert load_config(on).rtk == "on"
+        let yes = runtime_options(dir.path())
+        yes.rtk = .Some("yes")
+        assert load_config(yes).rtk == "on"
+        let bin = runtime_options(dir.path())
+        bin.rtk_bin = .Some("/opt/rtk")
+        assert load_config(bin).rtk_bin == "/opt/rtk"
+        let zero = runtime_options(dir.path())
+        zero.rtk_timeout_ms = .Some(0)
+        assert load_config(zero).rtk_timeout_ms == 2000
+        let kept = runtime_options(dir.path())
+        kept.rtk_timeout_ms = .Some(1500)
+        assert load_config(kept).rtk_timeout_ms == 1500
+        let capped = runtime_options(dir.path())
+        capped.rtk_timeout_ms = .Some(3000000000)
+        assert load_config(capped).rtk_timeout_ms == 2147483647
+    }
+}
+
+test "RTK: truncated rewrite output falls back to the original argv" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-rtk-huge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = "${dir.path()}/huge-rtk.sh"
+        rtk_put(bin, "#!/bin/sh\nexec awk 'BEGIN{for(i=0;i<20000;i++)printf \"w%d \",i}'\n")?
+        rtk_chmod(bin)?
+        let real = std.sys.Fs.resolve(bin)?
+        let rewriter = create_rtk_rewriter("on", real, rtk_path_env(), 5000) ?? fail process_error("PROCESS_SPAWN_FAILED", "huge rtk missing")
+        assert rewriter.rewrite(["git", "status"], dir.path(), .None) is .None
+    }
+}
+
+test "RTK: probe is bounded and treats a stalled binary as unavailable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-rtk-stall")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = "${dir.path()}/stall-rtk.sh"
+        rtk_put(bin, "#!/bin/sh\nsleep 10\n")?
+        rtk_chmod(bin)?
+        assert !probe_rtk(bin, rtk_path_env(), 200)
+        assert !probe_rtk("${dir.path()}/missing", rtk_path_env(), 200)
+    }
+}
+
+test "RTK: Docker sandbox keeps the requested argv and does not rewrite" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let ws = std.r#test.TempDir.with_prefix("clh-rtk-docker")?
+        defer std.r#test.TempDir.close_quiet(move ws)
+        let bin_dir = std.r#test.TempDir.with_prefix("clh-rtk-docker-bin")?
+        defer std.r#test.TempDir.close_quiet(move bin_dir)
+        let fake_rtk = write_fake_rtk(bin_dir.path())?
+        let fake_docker = "${bin_dir.path()}/fake-docker.sh"
+        let log_file = "${bin_dir.path()}/docker-args.txt"
+        rtk_put(fake_docker, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '${log_file}'\necho docker-unrewritten\n")?
+        rtk_chmod(fake_docker)?
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("c1", "process_exec", "{\"argv\":[\"git\",\"status\"]}"))
+        script.push(stream_text("done"))
+        let options = runtime_options(ws.path())
+        options.script = script
+        options.session_path = .Some("${ws.path()}/s.jsonl")
+        options.session_id = .Some("rtk-docker")
+        options.now = .Some("2026-12-18T00:00:00.000Z")
+        let choices: Vec<PromptChoice> = Vec.new()
+        choices.push(.AllowTool)
+        options.approval = PromptScript.new(choices)
+        options.sandbox = .Some("docker")
+        options.docker_image = .Some("node:24-alpine")
+        options.docker_bin = .Some(fake_docker.clone())
+        options.rtk = .Some("on")
+        options.rtk_bin = .Some(fake_rtk)
+        options.rtk_timeout_ms = .Some(1000)
+        let rt = create_runtime(options)?
+        let done = rt.run(run_options("run git status"))?
+        rt = done.runtime
+        assert done.result.ok
+        let exec_evt = json_field(rt.session.find("process/exec")[0], "data") ?? .Null
+        assert json_field_str(exec_evt, "sandbox") == .Some("docker")
+        assert json_field(exec_evt, "requestedArgv") is .None
+        if json_field(exec_evt, "argv") is .Some(argv) {
+            match argv {
+                .List { items } => {
+                    assert items.len() == 2
+                    assert (items.get(0).as_str() ?? "") == "git"
+                    assert (items.get(1).as_str() ?? "") == "status"
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => assert false,
+            }
+        } else {
+            assert false
+        }
+        let args = std.sys.Fs.read_text(log_file)?
+        assert args.contains("git")
+        assert args.contains("status")
+        assert !args.contains("rewrite")
+    }
+}
+
+test "RTK: real rtk binary rewrites an allowlisted command when available" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let path_env = rtk_path_env()
+        let bin = std.sys.Env.var("CLH_RTK_BIN") ?? "rtk"
+        if !probe_rtk(bin, path_env, 2000) { return }
+        let resolved = resolve_command_path(bin, path_env) ?? bin.clone()
+        let ws = std.r#test.TempDir.with_prefix("clh-rtk-real")?
+        defer std.r#test.TempDir.close_quiet(move ws)
+        rtk_put("${ws.path()}/a.txt", "a")?
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("c1", "process_exec", "{\"argv\":[\"ls\"]}"))
+        script.push(stream_text("done"))
+        let options = runtime_options(ws.path())
+        options.script = script
+        options.session_path = .Some("${ws.path()}/s.jsonl")
+        options.session_id = .Some("rtk-real")
+        options.now = .Some("2026-12-18T00:00:00.000Z")
+        let choices: Vec<PromptChoice> = Vec.new()
+        choices.push(.AllowTool)
+        options.approval = PromptScript.new(choices)
+        options.rtk = .Some("on")
+        options.rtk_bin = .Some(bin)
+        let rt = create_runtime(options)?
+        let done = rt.run(run_options("list files"))?
+        rt = done.runtime
+        assert done.result.ok
+        let exec_evt = json_field(rt.session.find("process/exec")[0], "data") ?? .Null
+        if json_field(exec_evt, "argv") is .Some(argv) {
+            match argv {
+                .List { items } => assert (items.get(0).as_str() ?? "") == resolved,
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => assert false,
+            }
+        } else {
+            assert false
+        }
+        assert (json_field_str(json_field(rt.session.find("tool/result")[0], "data") ?? .Null, "content") ?? "").contains("a.txt")
+    }
+}
