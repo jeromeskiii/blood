@@ -394,6 +394,36 @@ test "S1 Process seam: basename-only allowlist bypass is rejected; PATH-resolved
     }
 }
 
+test "S1 Process seam: timeout kills the whole process group" {
+    provide { std.sys.Host } {
+        let root_dir = std.r#test.TempDir.with_prefix("clh-pgroup")?
+        defer std.r#test.TempDir.close_quiet(move root_dir)
+        let root = root_dir.path()
+        let marker = "${root}/grandchild-survived.txt"
+        let path_env = host_path_env()
+        let proc = LocalProcess {
+            root: std.sys.Fs.resolve(root)?,
+            allowlist: ["node"],
+            path_env: path_env.clone(),
+            env: .Some(["PATH=${path_env}", "HOME=${root}"]),
+            timeout_ms: 150u64,
+        }
+        let script = "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', \"setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'alive'), 250)\", process.argv[1]], { stdio: 'ignore' }); setTimeout(() => {}, 5000);"
+        let timed = proc.exec(ProcessRequest { argv: ["node", "-e", script, marker.clone()], timeout_ms: .Some(150u64) })?
+        assert timed.timed_out
+        let waiter = LocalProcess {
+            root: std.sys.Fs.resolve(root)?,
+            allowlist: ["node"],
+            path_env: path_env.clone(),
+            env: .Some(["PATH=${path_env}", "HOME=${root}"]),
+            timeout_ms: 2000u64,
+        }
+        let waited = waiter.exec(ProcessRequest { argv: ["node", "-e", "setTimeout(() => {}, 400)"], timeout_ms: .Some(2000u64) })?
+        assert waited.exit_code == .Some(0u64)
+        assert !(std.sys.Fs.exists(marker)?)
+    }
+}
+
 test "S1 Process seam: timeout kills the child; stdout keeps UTF-8; nonzero exit is a result" {
     provide { std.sys.Host } {
     let root_dir = std.r#test.TempDir.with_prefix("clh-to")?

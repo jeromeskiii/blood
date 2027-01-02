@@ -14,6 +14,7 @@ Native Blood port of the **CL4R1T4S** harness domain layer (`cl-corpus` from [cl
 - **Done:** live HTTPS — OpenAI and Anthropic POST through `pkg/http` when no scripted replies are injected. `clh smoke` calls the live OpenAI provider and checks the returned nonce. Blood TLS is unaudited and not for production. Host tests stay offline with `http.Client.Stub`.
 - **Done:** Docker sandbox — `--sandbox docker` runs allowlisted argv in a read-only container with the workspace mounted at `/workspace`, network `none`, and dropped capabilities. Image and binary come from `CLH_DOCKER_IMAGE` / `CLH_DOCKER_BIN` (defaults `node:24-alpine` and `docker`). Host tests use a fake docker binary.
 - **Done:** RTK rewrite — local `process_exec` asks `rtk rewrite` after the allowlist check and fails open to the original argv. Docker stays unrewritten. Mode, binary, and timeout come from `--rtk`, `--rtk-bin`, `--rtk-timeout-ms`, `CLH_RTK`, and `CLH_RTK_BIN`. Host tests use a fake `rtk` binary.
+- **Done:** remaining runtime parity — timeout kills the whole local process group; `load_config` collects env values whose names end with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `PASS`; turn tests cover spill, write denial, process failure, `finishReason: length`, and `cl_export`; a live CLI child killed mid-tool resumes with a synthesized aborted result.
 
 ## Commands
 

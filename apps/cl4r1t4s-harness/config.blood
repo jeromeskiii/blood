@@ -226,6 +226,9 @@ pub fn load_config(options: RuntimeOptions) -> Config needs { std.sys.Env, std.s
     if std.sys.Env.var("CLH_API_KEY") is .Some(key) { push_secret(mut secrets, key) }
     if std.sys.Env.var("OPENAI_API_KEY") is .Some(key) { push_secret(mut secrets, key) }
     if std.sys.Env.var("ANTHROPIC_API_KEY") is .Some(key) { push_secret(mut secrets, key) }
+    for (name, value) in std.sys.Env.vars() {
+        if secret_name(name) { push_secret(mut secrets, value) }
+    }
     let path_env = env_or("PATH", "/usr/bin:/bin")
     let home = env_or("HOME", "/tmp")
     let resolved = try { std.sys.Fs.resolve(options.workspace_root)? } catch { std.sys.IoError { .. } => options.workspace_root.clone() }

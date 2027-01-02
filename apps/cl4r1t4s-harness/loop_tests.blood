@@ -661,3 +661,161 @@ test "live OpenAI runtime turn uses the HTTP client stub" {
         assert driven.runtime.http_calls().len() == 0
     }
 }
+
+priv fn stream_finish(text: str, reason: str) -> MockItem {
+    MockItem {
+        kind: "stream",
+        text: .Some(text.clone()),
+        tool_calls: Vec.new(),
+        usage: .None,
+        finish_reason: .Some(reason.clone()),
+        fail: .None,
+        summary: .None,
+        args_raw: .None,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    }
+}
+
+test "D2 Config/Secrets: env secrets redact and child HOME stays outside the workspace" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clh-cfg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let patch = std.sys.EnvPatch.new()
+            .set("PATH", "/usr/bin:/bin")?
+            .set("HOME", home)?
+            .set("CLH_API_KEY", "sk-supersecret123456")?
+            .set("EXTRA_TOKEN", "tok_abcdefghij")?
+        provide { std.sys.Env.Overlay(patch) } {
+            let cfg = load_config(runtime_options(dir.path()))
+            assert cfg.allowlist.contains("node")
+            assert cfg.allowlist.contains("git")
+            assert redact_text("key sk-supersecret123456 here", cfg.secrets) == "key [REDACTED:secret] here"
+            assert redact_text("mail me a@b.com", cfg.secrets) == "mail me [REDACTED:email]"
+            assert redact_text("ghp_1234567890abcdef", cfg.secrets) == "[REDACTED:github-token]"
+            assert redact_text("tok_abcdefghij", cfg.secrets) == "[REDACTED:secret]"
+            let child = std.text.join(cfg.child_env, "\n")
+            assert !child.contains("CLH_API_KEY")
+            assert !child.contains("EXTRA_TOKEN")
+            assert child.contains("HOME=${home}/.clh/home/")
+            assert !child.contains("HOME=${dir.path()}")
+        }
+        let other_patch = std.sys.EnvPatch.new()
+            .set("PATH", "/usr/bin:/bin")?
+            .set("HOME", home)?
+        provide { std.sys.Env.Overlay(other_patch) } {
+            let first = load_config(runtime_options(dir.path()))
+            let second = load_config(runtime_options("${dir.path()}/other"))
+            assert std.text.join(first.child_env, "\n") != std.text.join(second.child_env, "\n")
+            let openai = runtime_options(dir.path())
+            openai.provider = "openai"
+            let openai_cfg = load_config(openai)
+            if std.sys.Env.var("OPENAI_BASE_URL") is .None && std.sys.Env.var("CLH_BASE_URL") is .None {
+                assert openai_cfg.base_url == "https://api.openai.com/v1"
+            }
+            if std.sys.Env.var("CLH_MODEL") is .None { assert openai_cfg.model == "gpt-4o-mini" }
+        }
+        let anthropic_patch = std.sys.EnvPatch.new()
+            .set("PATH", "/usr/bin:/bin")?
+            .set("HOME", home)?
+            .set("ANTHROPIC_API_KEY", "anth-secret-key-123")?
+            .set("ANTHROPIC_BASE_URL", "https://anthropic.example/v1")?
+        provide { std.sys.Env.Overlay(anthropic_patch) } {
+            let options = runtime_options(dir.path())
+            options.provider = "anthropic"
+            let cfg = load_config(options)
+            assert cfg.api_key == .Some("anth-secret-key-123")
+            assert cfg.base_url == "https://anthropic.example/v1"
+            if std.sys.Env.var("CLH_MODEL") is .None { assert cfg.model == "claude-sonnet-5-5" }
+            assert redact_text("anth-secret-key-123", cfg.secrets) == "[REDACTED:secret]"
+        }
+    }
+}
+
+test "loop: oversized tool output spills and write denial leaves the file unwritten" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-spill")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let big = ""
+        for i in 0..80 { big.push("spill-line-${i} abcdefghijklmnopqrstuvwxyz\n") }
+        loop_put_file("${dir.path()}/big.txt", big)?
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("r1", "fs_read", "{\"path\":\"big.txt\"}"))
+        script.push(stream_text("saw spill"))
+        let options = open_mock(dir.path(), script)
+        options.tool_result_max_bytes = .Some(64)
+        let rt = create_runtime(options)?
+        let driven = drive(move rt, run_options("read the big file"))?
+        rt = driven.runtime
+        assert driven.result.ok
+        assert rt.session.find("tool/spill").len() == 1
+        let content = json_field_str(loop_event_data(rt.session.find("tool/result")[0]), "content") ?? ""
+        assert content.contains("TRUNCATED")
+        assert content.contains(".clh/spill/")
+        assert std.sys.Fs.exists("${dir.path()}/.clh/spill/r1.txt")?
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+
+        let deny_dir = std.r#test.TempDir.with_prefix("clh-loop-deny")?
+        defer std.r#test.TempDir.close_quiet(move deny_dir)
+        let deny_script: Vec<MockItem> = Vec.new()
+        deny_script.push(stream_tool("w1", "fs_write", "{\"path\":\"nope.txt\",\"content\":\"secret\"}"))
+        deny_script.push(stream_text("denied write"))
+        let deny_options = open_mock(deny_dir.path(), deny_script)
+        let choices: Vec<PromptChoice> = Vec.new()
+        choices.push(.Deny)
+        deny_options.approval = PromptScript.new(choices)
+        let deny_rt = create_runtime(deny_options)?
+        let deny_done = drive(move deny_rt, run_options("write nope"))?
+        deny_rt = deny_done.runtime
+        assert deny_done.result.ok
+        assert !(std.sys.Fs.exists("${deny_dir.path()}/nope.txt")?)
+        assert json_field_bool(loop_event_data(deny_rt.session.find("tool/result")[0]), "denied") == .Some(true)
+        assert (json_field_str(loop_event_data(deny_rt.session.find("permission/decision")[0]), "decision") ?? "") == "deny"
+        assert validate_replay(deny_rt.session.entries(), ValidateOptions {}).ok
+    }
+}
+
+test "loop: process_exec failure, finishReason length, and cl_export through a turn" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("clh-loop-procfail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script: Vec<MockItem> = Vec.new()
+        script.push(stream_tool("p1", "process_exec", "{\"argv\":[\"node\",\"-e\",\"process.exit(7)\"]}"))
+        script.push(stream_text("saw failure"))
+        let rt = create_runtime(open_mock(dir.path(), script))?
+        let driven = drive(move rt, run_options("run failing node"))?
+        rt = driven.runtime
+        assert driven.result.ok
+        let result = loop_event_data(rt.session.find("tool/result")[0])
+        assert json_field_bool(result, "isError") == .Some(true)
+        assert (json_field_str(result, "content") ?? "").contains("PROCESS_EXIT_NONZERO")
+        assert rt.session.find("process/exec").len() == 1
+        assert validate_replay(rt.session.entries(), ValidateOptions {}).ok
+
+        let length_dir = std.r#test.TempDir.with_prefix("clh-loop-length")?
+        defer std.r#test.TempDir.close_quiet(move length_dir)
+        let length_script: Vec<MockItem> = Vec.new()
+        length_script.push(stream_finish("truncated", "length"))
+        let length_rt = create_runtime(open_mock(length_dir.path(), length_script))?
+        let length_done = drive(move length_rt, run_options("truncated reply"))?
+        assert !length_done.result.ok
+        assert length_done.result.stop_reason == "length"
+        assert validate_replay(length_done.runtime.session.entries(), ValidateOptions {}).ok
+
+        let export_dir = std.r#test.TempDir.with_prefix("clh-loop-export")?
+        defer std.r#test.TempDir.close_quiet(move export_dir)
+        loop_put_file("${export_dir.path()}/ANTHROPIC/Claude.md", "# Claude\n\nYou are Claude.\n")?
+        let export_script: Vec<MockItem> = Vec.new()
+        export_script.push(stream_tool("e1", "cl_export", "{\"path\":\"manifest.json\"}"))
+        export_script.push(stream_text("exported"))
+        let export_rt = create_runtime(open_mock(export_dir.path(), export_script))?
+        let export_done = drive(move export_rt, run_options("export the manifest"))?
+        export_rt = export_done.runtime
+        assert export_done.result.ok
+        assert std.sys.Fs.exists("${export_dir.path()}/manifest.json")?
+        assert (json_field_str(loop_event_data(export_rt.session.find("tool/result")[0]), "content") ?? "").contains("manifest.json")
+        assert export_rt.session.find("worktree/mutation").len() == 1
+        assert validate_replay(export_rt.session.entries(), ValidateOptions {}).ok
+    }
+}
