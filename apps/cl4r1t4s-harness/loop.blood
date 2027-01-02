@@ -24,23 +24,47 @@ priv fn copy_workspace(ws: Workspace) -> Workspace {
     Workspace { root: ws.root.clone(), max_read_bytes: ws.max_read_bytes }
 }
 
-priv fn copy_process(proc: LocalProcess) -> LocalProcess {
-    let allowlist: Vec<str> = Vec.new()
-    for item in proc.allowlist { allowlist.push(item.clone()) }
-    let env: Option<Vec<str>> = if proc.env is .Some(entries) {
-        let copied: Vec<str> = Vec.new()
-        for entry in entries { copied.push(entry.clone()) }
-        .Some(copied)
-    } else {
-        .None
-    }
+priv fn copy_seam_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+priv fn copy_seam_env(env: Option<Vec<str>>) -> Option<Vec<str>> {
+    if env is .Some(entries) { .Some(copy_seam_strings(entries)) } else { .None }
+}
+
+priv fn copy_local(proc: LocalProcess) -> LocalProcess {
     LocalProcess {
         root: proc.root.clone(),
-        allowlist,
+        allowlist: copy_seam_strings(proc.allowlist),
         path_env: proc.path_env.clone(),
-        env,
+        env: copy_seam_env(proc.env),
         timeout_ms: proc.timeout_ms,
         max_buffer_bytes: proc.max_buffer_bytes,
+    }
+}
+
+priv fn copy_docker(proc: DockerProcess) -> DockerProcess {
+    DockerProcess {
+        root: proc.root.clone(),
+        allowlist: copy_seam_strings(proc.allowlist),
+        path_env: proc.path_env.clone(),
+        env: copy_seam_env(proc.env),
+        image: proc.image.clone(),
+        docker_bin: proc.docker_bin.clone(),
+        network: proc.network.clone(),
+        memory: proc.memory.clone(),
+        pids_limit: proc.pids_limit,
+        timeout_ms: proc.timeout_ms,
+        max_buffer_bytes: proc.max_buffer_bytes,
+    }
+}
+
+priv fn copy_process(proc: ProcessSeam) -> ProcessSeam {
+    match proc {
+        .Local(local) => .Local(copy_local(local)),
+        .Docker(docker) => .Docker(copy_docker(docker)),
     }
 }
 
@@ -168,8 +192,13 @@ priv fn audit_side_effect(mut rt: Runtime, name: str, args: std.json.Value, resu
         let _ = rt.session.append("fs/write", data.finish(), rt.now)?
     }
     if name == "process_exec" && json_field(result, "exitCode") is .Some(_) {
+        let sandbox = json_field_str(result, "sandbox") ?? rt.config.sandbox.clone()
         let data = std.json.object()
-        data.push("sandbox", json_str("local"))
+        data.push("sandbox", json_str(sandbox))
+        if sandbox == "docker" {
+            data.push("image", json_str(json_field_str(result, "image") ?? rt.config.docker_image.clone()))
+            if json_field_str(result, "containerName") is .Some(container) { data.push("containerName", json_str(container)) }
+        }
         data.push("argv", json_field(result, "argv") ?? .Null)
         data.push("cwd", json_field(result, "cwd") ?? json_str("."))
         data.push("exitCode", json_field(result, "exitCode") ?? .Null)

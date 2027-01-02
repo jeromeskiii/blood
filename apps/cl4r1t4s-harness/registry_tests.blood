@@ -421,7 +421,7 @@ test "S1 Process seam: timeout kills the child; stdout keeps UTF-8; nonzero exit
     assert failed.exit_code == .Some(7u64)
 
     let ws = Workspace.new(root)
-    let host = ToolHost { ws, process: proc }
+    let host = ToolHost { ws, process: ProcessSeam.Local(proc) }
     let reg = create_tool_registry()?
     let args = try { std.json.decode<std.json.Value>("{\"argv\":[\"node\",\"-e\",\"process.exit(7)\"]}")? } catch { std.json.Bad { .. } => fail json_error("args") }
     let outcome = reg.execute("process_exec", args, host)
@@ -451,13 +451,13 @@ test "S1 seams: ..-prefixed names stay usable; real traversal still rejected" {
 }
 
 test "registry executes fs_read and cl_tool_defs through the host" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Live } {
         std.sys.Fs.make_dir_all("/ws/ANTHROPIC")?
         std.sys.write_text("/ws/ANTHROPIC/Claude.md", "# Hello\n\nYou are Claude.\n")?
         let allow: Vec<str> = Vec.new()
         let host = ToolHost {
             ws: Workspace.new("/ws"),
-            process: LocalProcess { root: "/ws", allowlist: allow },
+            process: ProcessSeam.Local(LocalProcess { root: "/ws", allowlist: allow }),
         }
         let reg = create_tool_registry()?
         let args = try { std.json.decode<std.json.Value>("{\"path\":\"ANTHROPIC/Claude.md\"}")? } catch { std.json.Bad { .. } => fail json_error("args") }

@@ -9,9 +9,10 @@ Native Blood port of the **CL4R1T4S** harness domain layer (`cl-corpus` from [cl
 - **Done:** session JSONL (`SessionLog` create/open/append/seal), versioned `derive_messages` / `validate_replay`, crash-safe `repair_tool_pairing`, and retention/scrub with fingerprint rehash (`session_tests.blood`).
 - **Done:** tool registry (schema validation, frozen sorted definitions), builtin `fs_*` / `process_exec` / `cl_*` tools including a single `cl_tool_defs`, confined glob/edit/grep, local process allowlist, and permission policy (`registry_tests.blood`).
 - **Done:** LLM seam — typed errors and classification, jittered retry, JSONL fixture load/replay/record, scripted mock adapter, and OpenAI/Anthropic adapters over injected HTTP replies or live `http.Client` POSTs (`llm_tests.blood`).
-- **Done:** turn loop and runtime — config/secrets redaction, compaction, hooks (permission gate, spill, verify), `run_turn`, and `create_runtime` including resume repair and week1 fixture replay (`loop_tests.blood`). Docker sandbox and RTK rewrite are later.
-- **Done:** CLI — `run`, `chat`, `replay`, `validate`, `scrub`, `tools`, and `smoke`, with `--json` NDJSON, approval flags, and exit codes (`cli_tests.blood`). Docker and RTK are later.
+- **Done:** turn loop and runtime — config/secrets redaction, compaction, hooks (permission gate, spill, verify), `run_turn`, and `create_runtime` including resume repair and week1 fixture replay (`loop_tests.blood`). RTK rewrite is later.
+- **Done:** CLI — `run`, `chat`, `replay`, `validate`, `scrub`, `tools`, and `smoke`, with `--json` NDJSON, approval flags, and exit codes (`cli_tests.blood`). RTK is later.
 - **Done:** live HTTPS — OpenAI and Anthropic POST through `pkg/http` when no scripted replies are injected. `clh smoke` calls the live OpenAI provider and checks the returned nonce. Blood TLS is unaudited and not for production. Host tests stay offline with `http.Client.Stub`.
+- **Done:** Docker sandbox — `--sandbox docker` runs allowlisted argv in a read-only container with the workspace mounted at `/workspace`, network `none`, and dropped capabilities. Image and binary come from `CLH_DOCKER_IMAGE` / `CLH_DOCKER_BIN` (defaults `node:24-alpine` and `docker`). Host tests use a fake docker binary. RTK rewrite stays local-only and is still later.
 
 ## Commands
 

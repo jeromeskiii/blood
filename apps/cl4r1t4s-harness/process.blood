@@ -12,6 +12,9 @@ pub struct ProcessResult {
     pub duration_ms: u64
     pub truncated_stdout: bool
     pub truncated_stderr: bool
+    pub sandbox: str = "local"
+    pub image: Option<str> = .None
+    pub container_name: Option<str> = .None
 }
 
 pub struct LocalProcess {
@@ -23,10 +26,30 @@ pub struct LocalProcess {
     pub max_buffer_bytes: u64 = 1048576u64
 }
 
+/// Local or Docker backend behind the same process seam.
+pub enum ProcessSeam {
+    Local(LocalProcess)
+    Docker(DockerProcess)
+}
+
 pub struct ProcessRequest {
     pub argv: Vec<str>
     pub cwd: str = "."
     pub timeout_ms: Option<u64> = .None
+}
+
+priv struct SpawnCapture {
+    priv argv: Vec<str>
+    priv cwd: str
+    priv env: Option<Vec<str>>
+    priv timeout_ms: u64
+    priv max_buffer_bytes: u64
+    priv result_argv: Vec<str>
+    priv result_cwd: str
+    priv sandbox: str
+    priv image: Option<str>
+    priv container_name: Option<str>
+    priv spawn_name: str
 }
 
 pub fn LocalProcess.new(root: str, allowlist: Vec<str>) -> LocalProcess needs { std.sys.Fs } fails { Error } {
@@ -83,19 +106,24 @@ priv fn copy_argv(argv: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn LocalProcess.resolve_cwd(proc: LocalProcess, cwd: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
-    let candidate = if cwd.starts_with("/") { std.path.normalize(cwd) } else { std.path.normalize(std.path.join(proc.root, cwd)) }
-    if !within_process_root(proc.root, candidate) {
+/// Confine `cwd` to `root` and return the resolved absolute path plus the root-relative cwd.
+priv fn resolve_process_cwd(root: str, cwd: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let candidate = if cwd.starts_with("/") { std.path.normalize(cwd) } else { std.path.normalize(std.path.join(root, cwd)) }
+    if !within_process_root(root, candidate) {
         fail process_error("PROCESS_CWD_ESCAPE", "cwd escapes workspace root: ${cwd}")
     }
     let real = try { std.sys.Fs.resolve(candidate)? } catch { std.sys.IoError { .. } => fail process_error("PROCESS_CWD_NOT_FOUND", "cwd not found: ${cwd}") }
     let st = try { std.sys.Fs.stat(real)? } catch { std.sys.IoError { .. } => fail process_error("PROCESS_CWD_NOT_FOUND", "cwd not found: ${cwd}") }
     if !(st.kind is .Dir) { fail process_error("PROCESS_CWD_INVALID", "cwd is not a directory: ${cwd}") }
-    if !within_process_root(proc.root, real) {
+    if !within_process_root(root, real) {
         fail process_error("PROCESS_CWD_ESCAPE", "cwd resolves outside workspace root: ${cwd}")
     }
-    let rel = if real == proc.root { "." } else { real[proc.root.len() + 1..].clone() }
+    let rel = if real == root { "." } else { real[root.len() + 1..].clone() }
     (real, rel.replace("\\", "/"))
+}
+
+priv fn LocalProcess.resolve_cwd(proc: LocalProcess, cwd: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    resolve_process_cwd(proc.root, cwd)?
 }
 
 priv fn within_process_root(root: str, abs: str) -> bool {
@@ -136,52 +164,63 @@ priv fn exit_parts(status: std.sys.Exit) -> (Option<u64>, Option<str>) {
     }
 }
 
-/// Run an allowlisted argv array. Never invokes a shell.
-pub fn LocalProcess.exec(proc: LocalProcess, request: ProcessRequest) -> ProcessResult needs { std.sys.Fs, std.sys.Process } fails { Error } {
-    if request.argv.len() == 0 { fail process_error("PROCESS_INVALID_ARGV", "argv must be a non-empty array of strings") }
-    if !is_command_allowed(request.argv[0], proc.allowlist, proc.path_env) {
-        fail process_error("PROCESS_NOT_ALLOWED", "command not in allowlist: ${request.argv[0]}")
+priv fn copy_env(env: Option<Vec<str>>) -> Option<Vec<str>> {
+    if env is .Some(entries) {
+        let copied: Vec<str> = Vec.new()
+        for entry in entries { copied.push(entry.clone()) }
+        return .Some(copied)
     }
-    let (cwd_abs, cwd_rel) = proc.resolve_cwd(request.cwd)?
-    if proc.env is .Some(entries) {
+    .None
+}
+
+priv fn opt_text(value: Option<str>) -> Option<str> {
+    if value is .Some(text) { .Some(text.clone()) } else { .None }
+}
+
+/// Spawn argv without a shell, apply the timeout, and clip captured output.
+priv fn spawn_capture(job: SpawnCapture) -> ProcessResult needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if job.argv.len() == 0 { fail process_error("PROCESS_INVALID_ARGV", "argv must be a non-empty array of strings") }
+    if job.env is .Some(entries) {
         if env_home(entries) is .Some(home) && !home.is_empty() {
             let _made_home = try { std.sys.Fs.make_dir_all(home)?; true } catch { std.sys.IoError { .. } => false }
         }
     }
-    let cmd = std.sys.command(request.argv[0])
-    for i in 1..request.argv.len() { std.sys.arg(mut cmd, request.argv[i]) }
-    std.sys.in_dir(mut cmd, cwd_abs)
-    if proc.env is .Some(entries) {
+    let cmd = std.sys.command(job.argv[0])
+    for i in 1..job.argv.len() { std.sys.arg(mut cmd, job.argv[i]) }
+    std.sys.in_dir(mut cmd, job.cwd)
+    if job.env is .Some(entries) {
         let copied: Vec<str> = Vec.new()
         for e in entries { copied.push(e.clone()) }
         cmd.env = .Some(copied)
     }
-    let timeout_ms = request.timeout_ms ?? proc.timeout_ms
-    if timeout_ms > 0 { std.sys.timeout(mut cmd, timeout_ms * 1000000u64) }
+    if job.timeout_ms > 0 { std.sys.timeout(mut cmd, job.timeout_ms * 1000000u64) }
     let output = try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError { kind: .TimedOut, .. } => {
             return ProcessResult {
-                argv: copy_argv(request.argv),
-                cwd: cwd_rel,
+                argv: copy_argv(job.result_argv),
+                cwd: job.result_cwd.clone(),
                 exit_code: .None,
                 signal: .Some("SIGKILL"),
                 stdout: "",
                 stderr: "",
                 timed_out: true,
                 aborted: false,
-                duration_ms: timeout_ms,
+                duration_ms: job.timeout_ms,
                 truncated_stdout: false,
                 truncated_stderr: false,
+                sandbox: job.sandbox.clone(),
+                image: opt_text(job.image),
+                container_name: opt_text(job.container_name),
             }
         },
-        std.sys.IoError { kind, path } => fail process_error("PROCESS_SPAWN_FAILED", "failed to spawn ${request.argv[0]}: ${kind} ${path}"),
+        std.sys.IoError { kind, path } => fail process_error("PROCESS_SPAWN_FAILED", "failed to spawn ${job.spawn_name}: ${kind} ${path}"),
     }
-    let (stdout, trunc_out) = clip_text(output.stdout, proc.max_buffer_bytes)
-    let (stderr, trunc_err) = clip_text(output.stderr, proc.max_buffer_bytes)
+    let (stdout, trunc_out) = clip_text(output.stdout, job.max_buffer_bytes)
+    let (stderr, trunc_err) = clip_text(output.stderr, job.max_buffer_bytes)
     let (exit_code, signal) = exit_parts(output.status)
     ProcessResult {
-        argv: copy_argv(request.argv),
-        cwd: cwd_rel,
+        argv: copy_argv(job.result_argv),
+        cwd: job.result_cwd.clone(),
         exit_code: if output.timed_out { .None } else { exit_code },
         signal: if output.timed_out { .Some("SIGKILL") } else { signal },
         stdout,
@@ -191,6 +230,40 @@ pub fn LocalProcess.exec(proc: LocalProcess, request: ProcessRequest) -> Process
         duration_ms: output.elapsed_ms,
         truncated_stdout: trunc_out,
         truncated_stderr: trunc_err,
+        sandbox: job.sandbox.clone(),
+        image: opt_text(job.image),
+        container_name: opt_text(job.container_name),
+    }
+}
+
+/// Run an allowlisted argv array. Never invokes a shell.
+pub fn LocalProcess.exec(proc: LocalProcess, request: ProcessRequest) -> ProcessResult needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if request.argv.len() == 0 { fail process_error("PROCESS_INVALID_ARGV", "argv must be a non-empty array of strings") }
+    if !is_command_allowed(request.argv[0], proc.allowlist, proc.path_env) {
+        fail process_error("PROCESS_NOT_ALLOWED", "command not in allowlist: ${request.argv[0]}")
+    }
+    let (cwd_abs, cwd_rel) = proc.resolve_cwd(request.cwd)?
+    let timeout_ms = request.timeout_ms ?? proc.timeout_ms
+    spawn_capture(SpawnCapture {
+        argv: copy_argv(request.argv),
+        cwd: cwd_abs,
+        env: copy_env(proc.env),
+        timeout_ms,
+        max_buffer_bytes: proc.max_buffer_bytes,
+        result_argv: copy_argv(request.argv),
+        result_cwd: cwd_rel,
+        sandbox: "local",
+        image: .None,
+        container_name: .None,
+        spawn_name: request.argv[0].clone(),
+    })?
+}
+
+/// Dispatch one process request to the local or Docker backend.
+pub fn ProcessSeam.exec(seam: ProcessSeam, request: ProcessRequest) -> ProcessResult needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    match seam {
+        .Local(proc) => proc.exec(request)?,
+        .Docker(proc) => proc.exec(request)?,
     }
 }
 
@@ -211,5 +284,8 @@ pub fn process_result_json(result: ProcessResult) -> std.json.Value {
     obj.push("aborted", json_bool(result.aborted))
     obj.push("durationMs", json_u64(result.duration_ms))
     obj.push("truncated", truncated.finish())
+    obj.push("sandbox", json_str(result.sandbox))
+    if result.image is .Some(image) { obj.push("image", json_str(image)) }
+    if result.container_name is .Some(name) { obj.push("containerName", json_str(name)) }
     obj.finish()
 }

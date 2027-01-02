@@ -1,0 +1,120 @@
+namespace clh
+
+/// Docker process backend. Allowlist and cwd checks run on the host; the original argv runs in the container.
+pub struct DockerProcess {
+    pub root: str
+    pub allowlist: Vec<str>
+    pub path_env: str = "/usr/bin:/bin"
+    pub env: Option<Vec<str>> = .None
+    pub image: str = "node:24-alpine"
+    pub docker_bin: str = "docker"
+    pub network: str = "none"
+    pub memory: str = "512m"
+    pub pids_limit: u64 = 256u64
+    pub timeout_ms: u64 = 60000u64
+    pub max_buffer_bytes: u64 = 1048576u64
+}
+
+pub fn DockerProcess.new(root: str, allowlist: Vec<str>, image: str, docker_bin: str) -> DockerProcess needs { std.sys.Fs } fails { Error } {
+    let real = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => fail process_error("PROCESS_CWD_NOT_FOUND", "workspace root not found: ${root}") }
+    let list: Vec<str> = Vec.new()
+    for item in allowlist { list.push(item.clone()) }
+    DockerProcess { root: real, allowlist: list, image: image.clone(), docker_bin: docker_bin.clone() }
+}
+
+priv fn push_arg(mut argv: Vec<str>, value: str) {
+    argv.push(value.clone())
+}
+
+priv fn docker_user_arg() -> Option<str> {
+    if std.os.current_euid() is .Some(uid) && std.os.current_egid() is .Some(gid) {
+        return .Some("${uid}:${gid}")
+    }
+    .None
+}
+
+priv fn container_name() -> str needs { std.sys.Random } fails { Error } {
+    let raw = try { std.sys.Random.bytes(6)? } catch { std.os.Errno { .. } => fail process_error("PROCESS_SPAWN_FAILED", "cannot name docker container") }
+    "clh-${std.enc.hex_str(raw.view_of())}"
+}
+
+priv fn docker_workdir(rel: str) -> str {
+    if rel == "." || rel.is_empty() { return "/workspace" }
+    "/workspace/${rel}"
+}
+
+/// Best-effort container cleanup after a timed-out or aborted docker client.
+priv fn kill_container(docker_bin: str, name: str, env: Option<Vec<str>>) needs { std.sys.Process } {
+    let cmd = std.sys.command(docker_bin)
+    std.sys.arg(mut cmd, "kill")
+    std.sys.arg(mut cmd, name)
+    if env is .Some(entries) {
+        let copied: Vec<str> = Vec.new()
+        for entry in entries { copied.push(entry.clone()) }
+        cmd.env = .Some(copied)
+    }
+    std.sys.timeout(mut cmd, 5000u64 * 1000000u64)
+    let _killed = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Run the allowlisted argv inside a confined container. The result argv is the original command.
+pub fn DockerProcess.exec(proc: DockerProcess, request: ProcessRequest) -> ProcessResult needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    if request.argv.len() == 0 { fail process_error("PROCESS_INVALID_ARGV", "argv must be a non-empty array of strings") }
+    if !is_command_allowed(request.argv[0], proc.allowlist, proc.path_env) {
+        fail process_error("PROCESS_NOT_ALLOWED", "command not in allowlist: ${request.argv[0]}")
+    }
+    let (_cwd_abs, cwd_rel) = resolve_process_cwd(proc.root, request.cwd)?
+    let name = container_name()?
+    let docker_argv: Vec<str> = Vec.new()
+    push_arg(mut docker_argv, proc.docker_bin)
+    push_arg(mut docker_argv, "run")
+    push_arg(mut docker_argv, "--rm")
+    push_arg(mut docker_argv, "-i")
+    if docker_user_arg() is .Some(user) {
+        push_arg(mut docker_argv, "--user")
+        push_arg(mut docker_argv, user)
+    }
+    push_arg(mut docker_argv, "--name")
+    push_arg(mut docker_argv, name)
+    push_arg(mut docker_argv, "--network")
+    push_arg(mut docker_argv, proc.network)
+    push_arg(mut docker_argv, "--cap-drop")
+    push_arg(mut docker_argv, "ALL")
+    push_arg(mut docker_argv, "--security-opt")
+    push_arg(mut docker_argv, "no-new-privileges")
+    push_arg(mut docker_argv, "--memory")
+    push_arg(mut docker_argv, proc.memory)
+    push_arg(mut docker_argv, "--pids-limit")
+    push_arg(mut docker_argv, "${proc.pids_limit}")
+    push_arg(mut docker_argv, "--read-only")
+    push_arg(mut docker_argv, "--tmpfs")
+    push_arg(mut docker_argv, "/tmp:rw,noexec,nosuid,size=64m")
+    push_arg(mut docker_argv, "--tmpfs")
+    push_arg(mut docker_argv, "/run:rw,noexec,nosuid,size=16m")
+    push_arg(mut docker_argv, "-v")
+    push_arg(mut docker_argv, "${proc.root}:/workspace:rw")
+    push_arg(mut docker_argv, "-w")
+    push_arg(mut docker_argv, docker_workdir(cwd_rel))
+    push_arg(mut docker_argv, "-e")
+    push_arg(mut docker_argv, "HOME=/workspace")
+    push_arg(mut docker_argv, proc.image)
+    for arg in request.argv { push_arg(mut docker_argv, arg) }
+    let timeout_ms = request.timeout_ms ?? proc.timeout_ms
+    let result = spawn_capture(SpawnCapture {
+        argv: docker_argv,
+        cwd: proc.root.clone(),
+        env: copy_env(proc.env),
+        timeout_ms,
+        max_buffer_bytes: proc.max_buffer_bytes,
+        result_argv: copy_argv(request.argv),
+        result_cwd: cwd_rel,
+        sandbox: "docker",
+        image: .Some(proc.image.clone()),
+        container_name: .Some(name.clone()),
+        spawn_name: proc.docker_bin.clone(),
+    })?
+    if result.timed_out || result.aborted {
+        kill_container(proc.docker_bin, name, copy_env(proc.env))
+    }
+    result
+}

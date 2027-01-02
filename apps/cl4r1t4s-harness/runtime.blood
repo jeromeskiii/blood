@@ -12,7 +12,7 @@ pub struct Runtime {
     pub recorder: Option<RecordingSink>
     pub tools: ToolRegistry
     pub fs: Workspace
-    pub process: LocalProcess
+    pub process: ProcessSeam
     pub permissions: PermissionPolicy
     pub prompt: PromptScript
     pub compaction: Compaction
@@ -180,8 +180,8 @@ priv fn open_inner(options: RuntimeOptions, config: Config, tools_hash: str) -> 
 /// Wire config, session, LLM seam, tools, permissions, compaction, and the turn loop.
 pub fn create_runtime(move options: RuntimeOptions) -> Runtime needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock } fails { Error } {
     let config = load_config(options)
-    if config.sandbox != "local" {
-        fail Error { kind: .InvalidArgs, code: "SANDBOX", message: "only the local sandbox is wired in this slice" }
+    if config.sandbox != "local" && config.sandbox != "docker" {
+        fail Error { kind: .InvalidArgs, code: "SANDBOX", message: "sandbox must be local or docker" }
     }
     try { std.sys.Fs.make_dir_all(config.workspace_root)? } catch { std.sys.IoError { .. } => fail io_error("cannot create workspace ${config.workspace_root}") }
     let tools = create_tool_registry()?
@@ -223,9 +223,17 @@ pub fn create_runtime(move options: RuntimeOptions) -> Runtime needs { std.sys.F
         let _ = session.append("system", data.finish(), now)?
     }
     let fs = Workspace.with_read_cap(config.workspace_root, config.max_read_bytes)
-    let process = LocalProcess.new(config.workspace_root, config.allowlist)?
-    process.path_env = config.path_env.clone()
-    process.env = .Some(config.child_env.clone())
+    let process = if config.sandbox == "docker" {
+        let docker = DockerProcess.new(config.workspace_root, config.allowlist, config.docker_image, config.docker_bin)?
+        docker.path_env = config.path_env.clone()
+        docker.env = .Some(config.child_env.clone())
+        ProcessSeam.Docker(docker)
+    } else {
+        let local = LocalProcess.new(config.workspace_root, config.allowlist)?
+        local.path_env = config.path_env.clone()
+        local.env = .Some(config.child_env.clone())
+        ProcessSeam.Local(local)
+    }
     let permissions = PermissionPolicy { allowlist: config.allowlist.clone(), path_env: config.path_env.clone() }
     let recorder: Option<RecordingSink> = if options.record_fixture_path is .Some(_) {
         .Some(RecordingSink { header: record_header(config, tools_hash, options.prompt, now), exchanges: Vec.new() })

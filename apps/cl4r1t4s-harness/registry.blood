@@ -343,7 +343,7 @@ priv fn mark_failed(move result: std.json.Value) -> ToolOutcome {
 }
 
 /// Validate args, execute the named tool, and mark timeout/nonzero/ok:false as errors.
-pub fn ToolRegistry.execute(reg: ToolRegistry, name: str, args: std.json.Value, host: ToolHost) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } {
+pub fn ToolRegistry.execute(reg: ToolRegistry, name: str, args: std.json.Value, host: ToolHost) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     if reg.get(name) is .None {
         return ToolOutcome { ok: false, is_error: true, result: error_result("TOOL_NOT_FOUND", "unknown tool: ${name}") }
     }

@@ -280,7 +280,7 @@ priv fn clip_verify(text: str) -> str {
 }
 
 /// Stopping is a decision: abort, step cap, truncated output, then post-edit verify.
-pub fn before_stop(mut rt: Runtime, step: u64, finish_reason: Option<str>, aborted: bool) -> StopDecision needs { std.sys.Fs, std.sys.Process } fails { Error } {
+pub fn before_stop(mut rt: Runtime, step: u64, finish_reason: Option<str>, aborted: bool) -> StopDecision needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
     if aborted { return StopDecision { stop: true, reason: "aborted" } }
     if rt.config.max_steps > 0 && step >= rt.config.max_steps {
         return StopDecision { stop: true, reason: "max_steps" }

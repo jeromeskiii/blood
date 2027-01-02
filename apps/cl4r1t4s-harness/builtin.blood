@@ -3,7 +3,7 @@ namespace clh
 /// Workspace + process seams passed to every tool execution.
 pub struct ToolHost {
     pub ws: Workspace
-    pub process: LocalProcess
+    pub process: ProcessSeam
 }
 
 priv fn parse_schema(text: str) -> std.json.Value fails { Error } {
@@ -450,7 +450,7 @@ priv fn grep_json(result: GrepResult) -> std.json.Value {
 }
 
 /// Dispatch a validated tool call onto the FS, process, or corpus seam.
-pub fn execute_tool(name: str, args: std.json.Value, host: ToolHost) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Error } {
+pub fn execute_tool(name: str, args: std.json.Value, host: ToolHost) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
     if name == "fs_read" {
         let path = arg_str(args, "path") ?? fail invalid_args("path is required")
         return file_read_json(host.ws.read(path, arg_u64(args, "startLine"), arg_u64(args, "endLine"))?)
